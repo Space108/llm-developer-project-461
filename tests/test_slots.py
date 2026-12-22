@@ -88,3 +88,24 @@ def test_parse_without_time():
     assert slots.doctor_id == "smirnova"
     assert slots.day == date(2026, 12, 6)
     assert slots.at is None
+
+
+def test_parse_complaints_and_pain():
+    slots = parse("У меня болит зуб.", DOCTORS, TODAY, use_complaints=True)
+    assert slots.doctor_id == "smirnova"
+    assert slots.specialty_by_complaint == "терапевт"
+    assert slots.pain is True
+
+    slots = parse("Болит зуб мудрости.", DOCTORS, TODAY, use_complaints=True)
+    assert slots.doctor_id == "ivanov"
+    assert slots.specialty_by_complaint == "хирург"
+    assert slots.pain is True
+
+    slots = parse("Хочу записаться на чистку зубов.", DOCTORS, TODAY, use_complaints=True)
+    assert slots.doctor_id == "orlova"
+    assert slots.specialty_by_complaint == "гигиенист"
+    assert slots.pain is False
+
+    slots = parse("На 32 декабря.", DOCTORS, TODAY, use_complaints=True)
+    assert slots.day is None
+    assert slots.bad_date is True

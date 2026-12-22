@@ -7,7 +7,8 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from datetime import time as clock_time
 
 from voice import actions, clinic, llm
 from voice.asr import make_recognizer
@@ -28,9 +29,19 @@ class PendingAction:
 
 
 @dataclass
+class BookingDraft:
+    doctor_id: str | None = None
+    day: date | None = None
+    at: clock_time | None = None
+    pain: bool = False
+    doctor_asks: int = 0
+
+
+@dataclass
 class Session:
     messages: list[dict] = field(default_factory=list)
     pending: PendingAction | None = None
+    draft: BookingDraft | None = None
 
 
 class Assistant:
@@ -55,6 +66,12 @@ class Assistant:
             (
                 "confirm_clarify",
                 "Не расслышал. Скажите, пожалуйста, «да, записывайте» или «нет».",
+            ),
+            ("ask_complaint", "Что вас беспокоит? Я подберу врача и время."),
+            ("ask_date", "На какой день и время вас записать?"),
+            (
+                "ask_bad_date",
+                "Не удалось разобрать дату. Назовите, пожалуйста, другой день.",
             ),
         ):
             normalized = normalize(phrase)
@@ -92,6 +109,14 @@ class Assistant:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
+    def _doctors_list_phrase(self) -> str:
+        names = [
+            f"{doc.get('specialty', '')} {doc.get('surname', '')}".strip()
+            for doc in self.doctors
+        ]
+        listed = ", ".join(names)
+        return f"У нас принимают: {listed}. К кому вас записать?"
+
     async def _push_background(self, session_id: str, text: str) -> None:
         tts_text = normalize(text)
         audio_wav = await asyncio.to_thread(synthesize, tts_text)
@@ -114,32 +139,53 @@ class Assistant:
         text, tokens = await asyncio.to_thread(llm.answer, transcript, self.facts)
         return text, tokens
 
-    async def _offer_slot(self, session_id: str, slots: Slots) -> None:
+    async def _offer_slot(
+        self, session_id: str, slots: Slots, *, search_week: bool = False
+    ) -> None:
         """Фоновая задача: свободное время врача и предложение отдельным сообщением."""
         session = self._session(session_id)
         doctor = next(
             (item for item in self.doctors if item.get("id") == slots.doctor_id), None
         )
         doctor_name = doctor["name"] if doctor else (slots.doctor_id or "")
-        day_text = f"{slots.day.day} {MONTHS_GEN[slots.day.month - 1]}"
+        chosen: datetime | None = None
         try:
-            free = await clinic.get_free_slots(slots.doctor_id, slots.day)
+            if search_week:
+                for offset in range(7):
+                    candidate_day = slots.day + timedelta(days=offset)
+                    free = await clinic.get_free_slots(slots.doctor_id, candidate_day)
+                    if free:
+                        chosen = free[0]
+                        break
+            else:
+                free = await clinic.get_free_slots(slots.doctor_id, slots.day)
+                if free:
+                    if slots.at is not None:
+                        wanted = datetime.combine(slots.day, slots.at)
+                        chosen = min(
+                            free, key=lambda start: abs((start - wanted).total_seconds())
+                        )
+                    else:
+                        chosen = free[0]
         except Exception:  # noqa: BLE001 - пациенту всё равно нужен ответ в фоне
             session.pending = None
             text = "Не удалось проверить расписание. Попробуйте, пожалуйста, позже."
         else:
-            if not free:
+            if chosen is None:
                 session.pending = None
-                text = (
-                    f"На {day_text} свободного времени нет. "
-                    "Назовите, пожалуйста, другой день."
-                )
-            else:
-                if slots.at is not None:
-                    wanted = datetime.combine(slots.day, slots.at)
-                    chosen = min(free, key=lambda start: abs((start - wanted).total_seconds()))
+                if search_week:
+                    text = (
+                        "На ближайшую неделю свободного времени нет. "
+                        "Назовите, пожалуйста, другой день."
+                    )
                 else:
-                    chosen = free[0]
+                    day_text = f"{slots.day.day} {MONTHS_GEN[slots.day.month - 1]}"
+                    text = (
+                        f"На {day_text} свободного времени нет. "
+                        "Назовите, пожалуйста, другой день."
+                    )
+            else:
+                day_text = f"{chosen.day} {MONTHS_GEN[chosen.month - 1]}"
                 session.pending = PendingAction(
                     kind="book",
                     doctor_id=slots.doctor_id,
@@ -174,6 +220,12 @@ class Assistant:
             if session.pending is pending:
                 session.pending = None
         await self._push_background(session_id, text)
+
+    async def _synthesize_live(self, text: str) -> tuple[str, bytes, int]:
+        t0 = time.perf_counter()
+        tts_text = normalize(text)
+        audio_wav = await asyncio.to_thread(synthesize, tts_text)
+        return tts_text, audio_wav, round((time.perf_counter() - t0) * 1000)
 
     async def turn(self, session_id: str, wav: bytes) -> tuple[dict, dict]:
         started = time.perf_counter()
@@ -223,18 +275,78 @@ class Assistant:
         if handled:
             latency["route"] = round((time.perf_counter() - t0) * 1000)
         else:
-            # 2. Действие проверяем до заготовок: эмбеддинги путают просьбу о записи
-            # с типовым вопросом. Неполная просьба уходит в обычный ход ниже.
+            # 2. Действие и черновик просьбы проверяем до заготовок.
             action = actions.detect(transcript)
-            slots = Slots()
-            if action == "book" and self.today is not None:
-                slots = parse_slots(transcript, self.doctors, self.today)
-            latency["route"] = round((time.perf_counter() - t0) * 1000)
+            if (action == "book" or (action is None and session.draft is not None)) and (
+                self.today is not None
+            ):
+                draft = session.draft or BookingDraft()
+                session.draft = draft
+                parsed = parse_slots(
+                    transcript, self.doctors, self.today, use_complaints=True
+                )
+                if parsed.doctor_id:
+                    draft.doctor_id = parsed.doctor_id
+                if parsed.day:
+                    draft.day = parsed.day
+                if parsed.at:
+                    draft.at = parsed.at
+                if parsed.pain:
+                    draft.pain = True
+                latency["route"] = round((time.perf_counter() - t0) * 1000)
 
-            if action == "book" and slots.doctor_id and slots.day:
-                source = "action"
-                text, tts_text, audio_wav = self._canned["checking"]
-                self._spawn(self._offer_slot(session_id, slots))
+                if draft.doctor_id is None:
+                    source = "clarify"
+                    draft.doctor_asks += 1
+                    if draft.doctor_asks == 1:
+                        text, tts_text, audio_wav = self._canned["ask_complaint"]
+                    else:
+                        text = self._doctors_list_phrase()
+                        tts_text, audio_wav, latency["tts"] = await self._synthesize_live(
+                            text
+                        )
+                        tts_calls = 1
+                elif draft.day is None and not draft.pain:
+                    source = "clarify"
+                    if parsed.specialty_by_complaint:
+                        text = (
+                            f"С этим поможет {parsed.specialty_by_complaint}. "
+                            "На какой день вас записать?"
+                        )
+                        tts_text, audio_wav, latency["tts"] = await self._synthesize_live(
+                            text
+                        )
+                        tts_calls = 1
+                    elif parsed.bad_date:
+                        text, tts_text, audio_wav = self._canned["ask_bad_date"]
+                    else:
+                        text, tts_text, audio_wav = self._canned["ask_date"]
+                else:
+                    source = "action"
+                    search_week = draft.day is None and draft.pain
+                    slots_to_book = Slots(
+                        doctor_id=draft.doctor_id,
+                        day=draft.day or self.today,
+                        at=draft.at,
+                        pain=draft.pain,
+                    )
+                    session.draft = None
+                    if parsed.specialty_by_complaint:
+                        text = (
+                            f"С этим поможет {parsed.specialty_by_complaint}. "
+                            "Сейчас проверю расписание."
+                        )
+                        tts_text, audio_wav, latency["tts"] = await self._synthesize_live(
+                            text
+                        )
+                        tts_calls = 1
+                    else:
+                        text, tts_text, audio_wav = self._canned["checking"]
+                    self._spawn(
+                        self._offer_slot(
+                            session_id, slots_to_book, search_week=search_week
+                        )
+                    )
             else:
                 # 3. Заготовки по смыслу, LLM всегда последняя.
                 t0 = time.perf_counter()
@@ -253,10 +365,9 @@ class Assistant:
                     latency["llm"] = round((time.perf_counter() - t0) * 1000)
                     llm_calls = 1
 
-                    t0 = time.perf_counter()
-                    tts_text = normalize(text)
-                    audio_wav = await asyncio.to_thread(synthesize, tts_text)
-                    latency["tts"] = round((time.perf_counter() - t0) * 1000)
+                    tts_text, audio_wav, latency["tts"] = await self._synthesize_live(
+                        text
+                    )
                     tts_calls = 1
 
         latency["total"] = round((time.perf_counter() - started) * 1000)
