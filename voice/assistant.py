@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
 
+import httpx
+
 from voice import actions, clinic, llm
 from voice.asr import make_recognizer
 from voice.catalog import Catalog
@@ -26,10 +28,12 @@ class PendingAction:
     doctor_name: str
     start: datetime
     idempotency_key: str
+    appointment_id: str | None = None
 
 
 @dataclass
 class BookingDraft:
+    action: str = "book"
     doctor_id: str | None = None
     day: date | None = None
     at: clock_time | None = None
@@ -199,23 +203,122 @@ class Assistant:
                 )
         await self._push_background(session_id, text)
 
+    def _doctor_name(self, doctor_id: str | None) -> str:
+        doctor = next((item for item in self.doctors if item.get("id") == doctor_id), None)
+        return doctor["name"] if doctor else (doctor_id or "")
+
+    async def _prepare_cancel(self, session_id: str) -> None:
+        """Фоновая задача: найти последнюю запись пациента и спросить подтверждение."""
+        session = self._session(session_id)
+        try:
+            records = await clinic.list_appointments(session_id)
+        except Exception:  # noqa: BLE001 - сообщаем пациенту, не молчим
+            session.pending = None
+            text = "Не удалось проверить ваши записи. Попробуйте, пожалуйста, позже."
+        else:
+            if not records:
+                session.pending = None
+                text = "У вас нет активных записей."
+            else:
+                record = records[-1]
+                start = datetime.fromisoformat(record["start"])
+                doctor_name = self._doctor_name(record["doctor_id"])
+                day_text = f"{start.day} {MONTHS_GEN[start.month - 1]}"
+                session.pending = PendingAction(
+                    kind="cancel",
+                    doctor_id=record["doctor_id"],
+                    doctor_name=doctor_name,
+                    start=start,
+                    idempotency_key=uuid.uuid4().hex,
+                    appointment_id=record["id"],
+                )
+                text = (
+                    f"{doctor_name}, {day_text} в {start:%H:%M}. "
+                    "Отменить запись? Скажите «да, отменяйте» или «нет»."
+                )
+        await self._push_background(session_id, text)
+
+    async def _prepare_reschedule(
+        self, session_id: str, day: date, at: clock_time | None
+    ) -> None:
+        """Фоновая задача: найти последнюю запись и предложить новое время у того же врача."""
+        session = self._session(session_id)
+        day_text = f"{day.day} {MONTHS_GEN[day.month - 1]}"
+        try:
+            records = await clinic.list_appointments(session_id)
+            if not records:
+                session.pending = None
+                await self._push_background(session_id, "У вас нет активных записей.")
+                return
+            record = records[-1]
+            doctor_id = record["doctor_id"]
+            doctor_name = self._doctor_name(doctor_id)
+            free = await clinic.get_free_slots(doctor_id, day)
+        except Exception:  # noqa: BLE001 - сообщаем пациенту, не молчим
+            session.pending = None
+            text = "Не удалось проверить расписание. Попробуйте, пожалуйста, позже."
+        else:
+            if not free:
+                session.pending = None
+                text = (
+                    f"На {day_text} свободного времени нет. "
+                    "Назовите, пожалуйста, другой день."
+                )
+            else:
+                if at is not None:
+                    wanted = datetime.combine(day, at)
+                    chosen = min(
+                        free, key=lambda start: abs((start - wanted).total_seconds())
+                    )
+                else:
+                    chosen = free[0]
+                session.pending = PendingAction(
+                    kind="reschedule",
+                    doctor_id=doctor_id,
+                    doctor_name=doctor_name,
+                    start=chosen,
+                    idempotency_key=uuid.uuid4().hex,
+                    appointment_id=record["id"],
+                )
+                text = (
+                    f"{doctor_name}, {day_text} в {chosen:%H:%M}. "
+                    "Перенести запись? Скажите «да, записывайте» или «нет»."
+                )
+        await self._push_background(session_id, text)
+
     async def _execute_pending(self, session_id: str, pending: PendingAction) -> None:
-        """Фоновая задача: выполнить подтверждённую запись с idempotency_key."""
+        """Фоновая задача: выполнить подтверждённое действие (запись, перенос, отмена)."""
         session = self._session(session_id)
         day_text = f"{pending.start.day} {MONTHS_GEN[pending.start.month - 1]}"
         try:
-            await clinic.create_appointment(
-                patient=session_id,
-                doctor_id=pending.doctor_id,
-                start=pending.start,
-                idempotency_key=pending.idempotency_key,
-            )
-            text = (
-                f"Готово! Вы записаны: {pending.doctor_name}, "
-                f"{day_text} в {pending.start:%H:%M}."
-            )
+            if pending.kind == "cancel":
+                try:
+                    await clinic.cancel_appointment(pending.appointment_id or "")
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 404:
+                        raise
+                text = "Готово! Запись отменена."
+            elif pending.kind == "reschedule":
+                await clinic.reschedule_appointment(
+                    pending.appointment_id or "", pending.start
+                )
+                text = (
+                    f"Готово! Запись перенесена: {pending.doctor_name}, "
+                    f"{day_text} в {pending.start:%H:%M}."
+                )
+            else:
+                await clinic.create_appointment(
+                    patient=session_id,
+                    doctor_id=pending.doctor_id,
+                    start=pending.start,
+                    idempotency_key=pending.idempotency_key,
+                )
+                text = (
+                    f"Готово! Вы записаны: {pending.doctor_name}, "
+                    f"{day_text} в {pending.start:%H:%M}."
+                )
         except Exception:  # noqa: BLE001 - сообщаем пациенту о сбое, не молчим
-            text = "Не удалось оформить запись. Попробуйте, пожалуйста, ещё раз."
+            text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
         finally:
             if session.pending is pending:
                 session.pending = None
@@ -277,7 +380,33 @@ class Assistant:
         else:
             # 2. Действие и черновик просьбы проверяем до заготовок.
             action = actions.detect(transcript)
-            if (action == "book" or (action is None and session.draft is not None)) and (
+            is_reschedule = action == "reschedule" or (
+                action is None
+                and session.draft is not None
+                and session.draft.action == "reschedule"
+            )
+            if action == "cancel":
+                session.draft = None
+                latency["route"] = round((time.perf_counter() - t0) * 1000)
+                source = "action"
+                text, tts_text, audio_wav = self._canned["checking"]
+                self._spawn(self._prepare_cancel(session_id))
+            elif is_reschedule and self.today is not None:
+                parsed = parse_slots(transcript, self.doctors, self.today)
+                latency["route"] = round((time.perf_counter() - t0) * 1000)
+                if parsed.day is None:
+                    session.draft = BookingDraft(action="reschedule")
+                    source = "clarify"
+                    key = "ask_bad_date" if parsed.bad_date else "ask_date"
+                    text, tts_text, audio_wav = self._canned[key]
+                else:
+                    session.draft = None
+                    source = "action"
+                    text, tts_text, audio_wav = self._canned["checking"]
+                    self._spawn(
+                        self._prepare_reschedule(session_id, parsed.day, parsed.at)
+                    )
+            elif (action == "book" or (action is None and session.draft is not None)) and (
                 self.today is not None
             ):
                 draft = session.draft or BookingDraft()
