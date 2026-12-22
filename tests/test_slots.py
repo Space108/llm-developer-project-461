@@ -1,0 +1,90 @@
+from datetime import date, time
+
+from voice.slots import parse
+
+DOCTORS = [
+    {"id": "smirnova", "name": "Анна Сергеевна Смирнова", "surname": "Смирнова",
+     "specialty": "терапевт"},
+    {"id": "ivanov", "name": "Пётр Олегович Иванов", "surname": "Иванов",
+     "specialty": "хирург"},
+    {"id": "kuznetsov", "name": "Дмитрий Андреевич Кузнецов", "surname": "Кузнецов",
+     "specialty": "ортодонт"},
+    {"id": "orlova", "name": "Мария Викторовна Орлова", "surname": "Орлова",
+     "specialty": "гигиенист"},
+]
+
+TODAY = date(2026, 12, 1)  # вторник
+
+
+def test_parse_full_example():
+    slots = parse(
+        "Запишите меня к доктору Смирновой на 5 декабря в 14:30.",
+        DOCTORS,
+        TODAY,
+    )
+    assert slots.doctor_id == "smirnova"
+    assert slots.day == date(2026, 12, 5)
+    assert slots.at == time(14, 30)
+
+
+def test_parse_surname_cases():
+    assert parse("Запишите меня к доктору Смирновой.", DOCTORS, TODAY).doctor_id == "smirnova"
+    assert parse("Запишите меня к Иванову.", DOCTORS, TODAY).doctor_id == "ivanov"
+    assert parse("Запишите меня к врачу Иванову.", DOCTORS, TODAY).doctor_id == "ivanov"
+    assert parse("К ортодонту Кузнецову.", DOCTORS, TODAY).doctor_id == "kuznetsov"
+    assert parse("Запишите к Орловой.", DOCTORS, TODAY).doctor_id == "orlova"
+
+
+def test_parse_specialty():
+    assert parse("Запишите меня к ортодонту.", DOCTORS, TODAY).doctor_id == "kuznetsov"
+    assert parse("Запишите меня к хирургу.", DOCTORS, TODAY).doctor_id == "ivanov"
+    assert parse("Запишите меня к терапевту.", DOCTORS, TODAY).doctor_id == "smirnova"
+    assert parse("Запишите меня к гигиенисту.", DOCTORS, TODAY).doctor_id == "orlova"
+
+
+def test_parse_relative_days():
+    assert parse("Запишите меня на сегодня.", DOCTORS, TODAY).day == date(2026, 12, 1)
+    assert parse("Запишите меня на завтра.", DOCTORS, TODAY).day == date(2026, 12, 2)
+    assert parse("Запишите меня послезавтра.", DOCTORS, TODAY).day == date(2026, 12, 3)
+
+
+def test_parse_weekdays():
+    assert parse("Запишите меня в среду.", DOCTORS, TODAY).day == date(2026, 12, 2)
+    assert parse("Запишите меня в пятницу.", DOCTORS, TODAY).day == date(2026, 12, 4)
+    assert parse("Запишите меня на субботу.", DOCTORS, TODAY).day == date(2026, 12, 5)
+    assert parse("Запишите меня на понедельник.", DOCTORS, TODAY).day == date(2026, 12, 7)
+
+
+def test_parse_time_of_day_words():
+    assert parse("На 7 декабря в 10 утра.", DOCTORS, TODAY).at == time(10, 0)
+    assert parse("На 7 декабря в 5 вечера.", DOCTORS, TODAY).at == time(17, 0)
+    assert parse("На 7 декабря в 14:30.", DOCTORS, TODAY).at == time(14, 30)
+
+
+def test_parse_past_date_means_next_year():
+    slots = parse("Запишите меня на 15 ноября.", DOCTORS, TODAY)
+    assert slots.day == date(2027, 11, 15)
+
+
+def test_parse_future_date_this_year():
+    slots = parse("Запишите меня на 20 декабря.", DOCTORS, TODAY)
+    assert slots.day == date(2026, 12, 20)
+
+
+def test_parse_invalid_date_is_empty():
+    slots = parse("На 32 декабря.", DOCTORS, TODAY)
+    assert slots.day is None
+
+
+def test_parse_incomplete_request():
+    slots = parse("Хочу записаться на приём.", DOCTORS, TODAY)
+    assert slots.doctor_id is None
+    assert slots.day is None
+    assert slots.at is None
+
+
+def test_parse_without_time():
+    slots = parse("Запишите меня к доктору Смирновой на 6 декабря.", DOCTORS, TODAY)
+    assert slots.doctor_id == "smirnova"
+    assert slots.day == date(2026, 12, 6)
+    assert slots.at is None
