@@ -48,8 +48,14 @@ def test_normalize_strips_think_and_markdown():
 
 def test_normalize_empty_think():
     assert normalize("<think>\n\n</think>Мы открыты с 9:00 до 20:00.") == (
-        "Мы открыты с девять часов до двадцать часов."
+        "Мы открыты с девяти часов до двадцати часов."
     )
+
+
+def test_normalize_time_after_prepositions():
+    assert normalize("По будням с 9 до 20.") == "По будням с девяти до двадцати."
+    assert normalize("Приходите после 14:30.") == "Приходите после четырнадцати тридцати."
+    assert normalize("Ждём вас в 9:00.") == "Ждём вас в девять часов."
 
 
 def test_normalize_stress_on_stoit():

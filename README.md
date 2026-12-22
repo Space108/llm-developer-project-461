@@ -82,12 +82,11 @@ make scenarios
 
 Живой человек при проверке может включить бесплатный онлайн-голос Microsoft Edge TTS
 (женский `ru-RU-SvetlanaNeural`, звучит заметно естественнее Piper). Для этого нужны
-интернет и `ffmpeg` в PATH, а потом в `.env`:
+интернет и `ffmpeg` в PATH. Добавьте в `.env` две строки и перезапустите `make api`:
 
 ```bash
 TTS_PROVIDER=edge
 EDGE_VOICE=ru-RU-SvetlanaNeural
-make api
 ```
 
 Аудио Edge приходит в MP3, ассистент сам конвертирует его в WAV через `ffmpeg`.

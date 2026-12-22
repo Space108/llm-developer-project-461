@@ -55,6 +55,13 @@ def test_parse_weekdays():
     assert parse("Запишите меня на понедельник.", DOCTORS, TODAY).day == date(2026, 12, 7)
 
 
+def test_parse_move_takes_new_date():
+    slots = parse("Перенесите мой приём с понедельника на среду.", DOCTORS, TODAY)
+    assert slots.day == date(2026, 12, 2)
+    slots = parse("Перенесите с 5 декабря в 14:30 на 10 декабря в 11:00.", DOCTORS, TODAY)
+    assert (slots.day, slots.at) == (date(2026, 12, 10), time(11, 0))
+
+
 def test_parse_time_of_day_words():
     assert parse("На 7 декабря в 10 утра.", DOCTORS, TODAY).at == time(10, 0)
     assert parse("На 7 декабря в 5 вечера.", DOCTORS, TODAY).at == time(17, 0)
