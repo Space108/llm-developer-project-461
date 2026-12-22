@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 import re
-import threading
+from functools import lru_cache
 
 from openai import OpenAI
 
 from voice import config
 
-_client_lock = threading.Lock()
-_client: OpenAI | None = None
 
-
-def _get_client() -> OpenAI:
-    global _client
-    with _client_lock:
-        if _client is None:
-            _client = OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY)
-        return _client
+@lru_cache(maxsize=1)
+def _client() -> OpenAI:
+    return OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY)
 
 
 def answer(question: str, facts: str) -> tuple[str, int]:
@@ -31,8 +25,7 @@ def answer(question: str, facts: str) -> tuple[str, int]:
         "«Точную информацию уточнит администратор клиники».\n\n"
         f"Сведения о клинике:\n{facts}"
     )
-    client = _get_client()
-    response = client.chat.completions.create(
+    response = _client().chat.completions.create(
         model=config.LLM_MODEL,
         messages=[
             {"role": "system", "content": system},
