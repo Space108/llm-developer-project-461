@@ -53,7 +53,7 @@
   <h1>Стоматология «Улыбка»<span class="sub">голосовой ассистент</span></h1>
   <button id="reset" title="Очистить расписание мока и начать новый разговор">Сбросить</button>
 </header>
-<main><div id="chat"><p class="hint" id="hint">Нажмите на микрофон или пробел и задайте вопрос. Второе нажатие отправляет запись.</p></div></main>
+<main><div id="chat"><p class="hint" id="hint">Нажмите на микрофон или пробел, задайте вопрос и сделайте паузу - запись отправится сама. Второе нажатие отправляет сразу.</p></div></main>
 <footer>
   <button id="mic" aria-label="Микрофон">
     <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 15a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v7a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"/></svg>
@@ -163,17 +163,27 @@ async function toWav(blob) {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-function meter(stream) {
+function meter(stream, onSilence) {
   const context = new AudioContext();
   const analyser = context.createAnalyser();
   analyser.fftSize = 512;
   context.createMediaStreamSource(stream).connect(analyser);
   const data = new Uint8Array(analyser.fftSize);
   let frame;
+  const startedAt = performance.now();
+  let lastVoiceAt = startedAt;
   const tick = () => {
     analyser.getByteTimeDomainData(data);
     const peak = data.reduce((max, v) => Math.max(max, Math.abs(v - 128)), 0) / 128;
+    const now = performance.now();
+    if (peak > 0.05) lastVoiceAt = now;
     mic.style.setProperty("--level", Math.min(1, peak * 2).toFixed(2));
+    if (onSilence && now - startedAt > 900 && now - lastVoiceAt > 1100) {
+      const silence = onSilence;
+      onSilence = null;
+      silence();
+      return;
+    }
     frame = requestAnimationFrame(tick);
   };
   tick();
@@ -189,9 +199,9 @@ async function startRecording() {
   recorder.ondataavailable = event => chunks.push(event.data);
   recorder.onstop = () => send(new Blob(chunks, { type: recorder.mimeType }));
   recorder.start();
-  meterStop = meter(stream);
+  meterStop = meter(stream, () => { if (recorder) stopRecording(); });
   mic.classList.add("rec");
-  setStatus("Слушаю… нажмите ещё раз, чтобы отправить");
+  setStatus("Слушаю… говорите, пауза отправит запись");
 }
 
 function stopRecording() {

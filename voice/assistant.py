@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from voice import clinic, llm
 from voice.asr import make_recognizer
+from voice.catalog import Catalog
 from voice.normalize import normalize
 from voice.tts import synthesize
 
@@ -21,8 +22,15 @@ class Session:
 class Assistant:
     def __init__(self) -> None:
         self.recognizer = make_recognizer()
-        # Прогреваем Piper сейчас, а не на первом ходе пациента.
-        synthesize("Здравствуйте.")
+        # Каталог заготовок и их аудио считаем один раз при старте:
+        # в ходе типовой вопрос отвечаем без LLM и без синтеза.
+        self.catalog = Catalog()
+        self.template_audio: dict[str, bytes] = {}
+        self.template_text: dict[str, str] = {}
+        for item in self.catalog.items:
+            normalized = normalize(item.answer)
+            self.template_text[item.id] = normalized
+            self.template_audio[item.id] = synthesize(normalized)
         self.facts = ""
         self.sessions: dict[str, Session] = {}
         self.turns: dict[str, dict] = {}
@@ -53,14 +61,34 @@ class Assistant:
         transcript = await asyncio.to_thread(self.recognizer.transcribe, wav)
         latency["asr"] = round((time.perf_counter() - t0) * 1000)
 
+        # Выбор ответа: сначала заготовки по смыслу, LLM всегда последняя.
         t0 = time.perf_counter()
-        text, llm_tokens = await self._generated(transcript)
-        latency["llm"] = round((time.perf_counter() - t0) * 1000)
+        item, score = self.catalog.scores([transcript])[0]
+        latency["route"] = round((time.perf_counter() - t0) * 1000)
+        latency["llm"] = 0
+        latency["tts"] = 0
+        llm_calls = 0
+        llm_tokens = 0
+        tts_calls = 0
 
-        t0 = time.perf_counter()
-        tts_text = normalize(text)
-        audio_wav = await asyncio.to_thread(synthesize, tts_text)
-        latency["tts"] = round((time.perf_counter() - t0) * 1000)
+        if score >= self.catalog.threshold:
+            source = "template"
+            text = item.answer
+            tts_text = self.template_text[item.id]
+            audio_wav = self.template_audio[item.id]
+        else:
+            source = "generated"
+            t0 = time.perf_counter()
+            text, llm_tokens = await self._generated(transcript)
+            latency["llm"] = round((time.perf_counter() - t0) * 1000)
+            llm_calls = 1
+
+            t0 = time.perf_counter()
+            tts_text = normalize(text)
+            audio_wav = await asyncio.to_thread(synthesize, tts_text)
+            latency["tts"] = round((time.perf_counter() - t0) * 1000)
+            tts_calls = 1
+
         latency["total"] = round((time.perf_counter() - started) * 1000)
 
         turn_id = uuid.uuid4().hex
@@ -72,18 +100,20 @@ class Assistant:
             "turn_id": turn_id,
             "session_id": session_id,
             "transcript": transcript,
-            "source": "generated",
+            "source": source,
+            "score": score,
             "text": text,
             "tts_text": tts_text,
-            "llm_calls": 1,
+            "llm_calls": llm_calls,
             "llm_tokens": llm_tokens,
-            "tts_calls": 1,
+            "tts_calls": tts_calls,
             "latency_ms": latency,
         }
         self.turns[turn_id] = log
         self._session(session_id).messages.append(
             {
                 "kind": "reply",
+                "turn_id": turn_id,
                 "text": text,
                 "audio_url": audio_url,
                 "at": time.time(),
@@ -93,7 +123,7 @@ class Assistant:
         body = {
             "turn_id": turn_id,
             "session_id": session_id,
-            "source": "generated",
+            "source": source,
             "text": text,
             "audio_url": audio_url,
         }

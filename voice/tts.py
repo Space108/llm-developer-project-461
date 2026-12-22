@@ -1,8 +1,15 @@
-"""Синтез речи через Piper. Голос загружается один раз при первом вызове."""
+"""Синтез речи: локальный Piper по умолчанию, опционально онлайн Edge TTS.
+
+Выбор задаётся TTS_PROVIDER в окружении (см. voice/config.py). Автопроверка
+использует Piper: он работает офлайн и возвращает WAV.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import io
+import subprocess
+import time
 import wave
 from functools import lru_cache
 
@@ -16,10 +23,52 @@ def _load_voice(path: str) -> PiperVoice:
     return PiperVoice.load(path)
 
 
-def synthesize(text: str) -> bytes:
-    """Озвучивает текст в WAV-байты."""
+def _synthesize_piper(text: str) -> bytes:
     voice = _load_voice(config.PIPER_VOICE)
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav_file:
         voice.synthesize_wav(text, wav_file)
     return buffer.getvalue()
+
+
+async def _edge_mp3(text: str) -> bytes:
+    import edge_tts
+
+    communicate = edge_tts.Communicate(text, config.EDGE_VOICE)
+    chunks = []
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            chunks.append(chunk["data"])
+    return b"".join(chunks)
+
+
+def _synthesize_edge(text: str) -> bytes:
+    """Edge TTS отдаёт MP3, конвертируем в WAV через ffmpeg (нужен в PATH).
+
+    Сервис периодически закрывает соединение до аудио, поэтому повторяем запрос;
+    если все попытки не вышли, озвучивает локальный Piper, лишь бы не молчать.
+    """
+    last_error: Exception | None = None
+    for attempt in range(4):
+        try:
+            mp3 = asyncio.run(_edge_mp3(text))
+        except Exception as error:  # noqa: BLE001 - повторяем сетевой запрос целиком
+            last_error = error
+            time.sleep(1 + attempt)
+            continue
+        finished = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "wav", "pipe:1"],
+            input=mp3,
+            capture_output=True,
+            check=True,
+        )
+        return finished.stdout
+    print(f"Edge TTS недоступен ({last_error}), fallback на Piper")
+    return _synthesize_piper(text)
+
+
+def synthesize(text: str) -> bytes:
+    """Озвучивает текст в WAV-байты провайдером из TTS_PROVIDER."""
+    if config.TTS_PROVIDER == "edge":
+        return _synthesize_edge(text)
+    return _synthesize_piper(text)
