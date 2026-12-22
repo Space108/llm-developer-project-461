@@ -1,4 +1,6 @@
-from voice.actions import detect
+import pytest
+
+from voice.actions import confirmation, detect
 
 
 def test_detect_book():
@@ -22,9 +24,39 @@ def test_detect_none_for_question():
     assert detect("Сколько стоит чистка зубов?") is None
 
 
-def test_confirmation():
-    from voice.actions import confirmation
+@pytest.mark.parametrize("text", [
+    "Давайте.", "Ага.", "Угу.", "Хорошо.", "Конечно.", "Ну да.", "Да, всё верно.",
+    "Записывайте, пожалуйста.", "Да, отмените.", "Отменяйте.", "Да, меня устраивает.",
+])
+def test_confirmation_colloquial_yes(text):
+    assert confirmation(text) == "yes"
 
+
+@pytest.mark.parametrize("text", [
+    "Да нет, не надо.", "Да нет.", "Да не надо.", "Ну нет.", "Не нужно.", "Не хочу.",
+    "Да, не записывайте.", "Я передумал.", "Нет, не отменяйте.", "Не подходит.",
+])
+def test_confirmation_refusal(text):
+    assert confirmation(text) == "no"
+
+
+@pytest.mark.parametrize("text", [
+    "Да, но лучше в другой день.", "Да подождите.", "Да, только не к Смирновой.",
+    "Да, запишите к Иванову.", "Хорошо, я подумаю.", "Да, а сколько это стоит?",
+])
+def test_confirmation_with_addition_is_not_yes(text):
+    assert confirmation(text) == "partial"
+
+
+@pytest.mark.parametrize("text", [
+    "Отмените мою запись.", "Спасибо.", "Мне нет сорока лет, подойдут ли брекеты?",
+    "Не хочу ставить пломбу, что делать?", "Пока не знаю.", "",
+])
+def test_confirmation_skips_other_phrases(text):
+    assert confirmation(text) is None
+
+
+def test_confirmation():
     assert confirmation("Да.") == "yes"
     assert confirmation("Да, записывайте.") == "yes"
     assert confirmation("Да, подтверждаю.") == "yes"
