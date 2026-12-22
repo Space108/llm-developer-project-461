@@ -28,6 +28,21 @@ class Slots:
     doctor_id: str | None = None
     day: date | None = None
     at: time | None = None
+    specialty_by_complaint: str | None = None
+    pain: bool = False
+    bad_date: bool = False
+
+
+# Узкие специальности проверяем раньше терапевта, иначе «болит зуб мудрости»
+# уйдёт к терапевту вместо хирурга.
+COMPLAINT_SPECIALTIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("хирург", ("удал", "мудрост", "опух", "флюс")),
+    ("ортодонт", ("брекет", "прикус")),
+    ("гигиенист", ("чистк", "налет", "гигиен")),
+    ("терапевт", ("болит", "болят", "боль", "больно", "ноет", "пломб", "кариес")),
+)
+
+PAIN_RE = re.compile(r"\b(болит|болят|боль\w*|больно|ноет)\b")
 
 
 def _word_forms(word: str) -> set[str]:
@@ -146,12 +161,39 @@ def _find_time(lowered: str) -> time | None:
     return None
 
 
-def parse(text: str, doctors: list[dict], today: date) -> Slots:
+def _find_by_complaint(lowered: str, doctors: list[dict]) -> tuple[str | None, str | None]:
+    for specialty, stems in COMPLAINT_SPECIALTIES:
+        if any(stem in lowered for stem in stems):
+            for doctor in doctors:
+                if (doctor.get("specialty") or "").lower() == specialty:
+                    return doctor["id"], specialty
+    return None, None
+
+
+def _has_date_attempt(lowered: str) -> bool:
+    if re.search(rf"\b({MONTHS_PATTERN})\b", lowered):
+        return True
+    if re.search(r"\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b", lowered):
+        return True
+    return "числ" in lowered
+
+
+def parse(
+    text: str, doctors: list[dict], today: date, *, use_complaints: bool = False
+) -> Slots:
     """Разбирает реплику на врача, дату и время; отсутствующие части пустые."""
     lowered = text.lower().replace("ё", "е")
     tokens = re.findall(r"[^\W_]+", lowered, flags=re.UNICODE)
+    doctor_id = _find_doctor(tokens, doctors)
+    specialty_by_complaint: str | None = None
+    if doctor_id is None and use_complaints:
+        doctor_id, specialty_by_complaint = _find_by_complaint(lowered, doctors)
+    day = _find_day(lowered, tokens, today)
     return Slots(
-        doctor_id=_find_doctor(tokens, doctors),
-        day=_find_day(lowered, tokens, today),
+        doctor_id=doctor_id,
+        day=day,
         at=_find_time(lowered),
+        specialty_by_complaint=specialty_by_complaint,
+        pain=bool(PAIN_RE.search(lowered)),
+        bad_date=day is None and _has_date_attempt(lowered),
     )
