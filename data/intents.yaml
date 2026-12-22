@@ -21,6 +21,12 @@
   expected: after_extraction
 - text: Сколько стоит имплант?
   expected: null
+- text: Сколько стоит вылечить кариес?
+  expected: null
+- text: Сколько стоит удалить зуб?
+  expected: null
+- text: Во сколько мне обойдутся брекеты?
+  expected: null
 - text: Можно ли пить кофе после пломбы?
   expected: null
 - text: У меня опухла щека после лечения, что делать?

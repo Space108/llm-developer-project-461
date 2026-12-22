@@ -43,7 +43,7 @@ async def get_free_slots(doctor_id: str, day: date) -> list[datetime]:
 async def create_appointment(
     patient: str, doctor_id: str, start: datetime, idempotency_key: str
 ) -> dict:
-    """POST /appointments: создать запись (пока без подтверждения пациента)."""
+    """POST /appointments: создать запись, повтор с тем же ключом вернёт её же."""
     async with _client() as client:
         response = await client.post(
             "/appointments",

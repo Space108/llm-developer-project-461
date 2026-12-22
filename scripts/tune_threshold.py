@@ -10,8 +10,10 @@ from voice import config
 from voice.catalog import Catalog
 
 
-def best_threshold(pairs: list[tuple[str | None, str, float]]) -> tuple[float, float]:
-    """Подбирает порог по парам (expected_id | None, found_id, score).
+def best_threshold(pairs: list[tuple[str | None, str | None, float]]) -> tuple[float, float]:
+    """Подбирает порог по парам (expected_id | None, found_id | None, score).
+
+    found_id пустой, если ближайшая запись каталога без готового ответа.
 
     Перебирает пороги от 0.3 до 0.95 с шагом 0.005. Если лучших порогов несколько,
     возвращает середину интервала и долю верных ответов.
@@ -47,10 +49,10 @@ def main() -> None:
     texts = [entry["text"] for entry in intents]
     found_list = catalog.scores(texts)
 
-    pairs: list[tuple[str | None, str, float]] = []
+    pairs: list[tuple[str | None, str | None, float]] = []
     for entry, (item, score) in zip(intents, found_list, strict=True):
         expected = entry["expected"]
-        pairs.append((expected, item.id, score))
+        pairs.append((expected, item.id if item.answer is not None else None, score))
         exp_label = expected if expected is not None else "null"
         print(f"{score:.3f}  найдено: {item.id:<18}  ожидалось: {exp_label:<18}  {entry['text']}")
 
@@ -60,7 +62,9 @@ def main() -> None:
         for expected, found, score in pairs
         if expected is not None and found == expected
     ]
-    negatives = [score for expected, _, score in pairs if expected is None]
+    negatives = [
+        score for expected, found, score in pairs if expected is None and found is not None
+    ]
 
     print()
     print(f"Лучший порог: {threshold:.3f}, верных: {accuracy:.1%}")

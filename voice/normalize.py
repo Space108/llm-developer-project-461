@@ -70,6 +70,23 @@ def _replace_time(match: re.Match[str]) -> str:
     return f"{hour_word} {num2words(minutes, lang='ru')}"
 
 
+def _replace_time_genitive(match: re.Match[str]) -> str:
+    """Время после «с», «до», «от», «после»: «с девяти часов», «до двадцати тридцати»."""
+    preposition, hours, minutes = match.group(1), int(match.group(2)), int(match.group(3))
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+        return match.group(0)
+    hour_word = num2words(hours, lang="ru", case="genitive")
+    if minutes == 0:
+        return f"{preposition} {hour_word} {'часа' if hours in (1, 21) else 'часов'}"
+    zero = "ноль " if minutes < 10 else ""
+    return f"{preposition} {hour_word} {zero}{num2words(minutes, lang='ru', case='genitive')}"
+
+
+def _replace_range(match: re.Match[str]) -> str:
+    start, end = (num2words(int(part), lang="ru", case="genitive") for part in match.groups())
+    return f"с {start} до {end}"
+
+
 def _replace_rubles(match: re.Match[str]) -> str:
     raw = re.sub(r"[\s\u00a0]+", "", match.group(1))
     amount = int(raw)
@@ -122,7 +139,14 @@ def normalize(text: str) -> str:
         flags=re.IGNORECASE,
     )
 
-    # 5. Время HH:MM
+    # 5. Время HH:MM, после предлогов в родительном падеже; «с 9 до 20» без минут
+    result = re.sub(
+        r"\b(с|до|от|после)\s+(\d{1,2}):(\d{2})\b",
+        _replace_time_genitive,
+        result,
+        flags=re.IGNORECASE,
+    )
+    result = re.sub(r"\bс\s+(\d{1,2})\s+до\s+(\d{1,2})\b(?![:.,]\d)", _replace_range, result)
     result = re.sub(r"\b(\d{1,2}):(\d{2})\b", _replace_time, result)
 
     # 6. Суммы в рублях: «3 500 ₽», «21 руб.», «1 200 рублей»
@@ -143,5 +167,4 @@ def normalize(text: str) -> str:
     result = re.sub(r"\b\d{1,3}(?:[\s\u00a0]\d{3})+\b|\b\d+\b", _replace_integer, result)
 
     # 10. Убрать лишние пробелы
-    result = re.sub(r"\s+", " ", result).strip()
-    return result
+    return re.sub(r"\s+", " ", result).strip()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 from openai import OpenAI
 
@@ -10,13 +12,17 @@ from voice import config
 INSTRUCT = "Instruct: Найди типовой вопрос пациента стоматологии с тем же смыслом\nQuery: "
 
 
+@lru_cache(maxsize=1)
+def _client() -> OpenAI:
+    return OpenAI(base_url=config.EMBED_BASE_URL, api_key=config.LLM_API_KEY)
+
+
 def embed(texts: list[str]) -> np.ndarray:
     """Возвращает нормированные к длине 1 векторы для каждого текста."""
     if not texts:
         return np.empty((0, 0), dtype=np.float32)
 
-    client = OpenAI(base_url=config.EMBED_BASE_URL, api_key=config.LLM_API_KEY)
-    response = client.embeddings.create(
+    response = _client().embeddings.create(
         model=config.EMBED_MODEL,
         input=[INSTRUCT + text for text in texts],
     )

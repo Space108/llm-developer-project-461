@@ -22,6 +22,11 @@ WEEKDAYS = (
     (6, "воскресень"),
 )
 
+MOVED_FROM_RE = re.compile(
+    rf"\bсо?\s+(?:\d{{1,2}}\s+(?:{MONTHS_PATTERN})|(?:{'|'.join(stem for _, stem in WEEKDAYS)})\w*)"
+    r"(?:\s+\S+){0,3}?\s+на\s+"
+)
+
 
 @dataclass
 class Slots:
@@ -188,11 +193,13 @@ def parse(
     specialty_by_complaint: str | None = None
     if doctor_id is None and use_complaints:
         doctor_id, specialty_by_complaint = _find_by_complaint(lowered, doctors)
-    day = _find_day(lowered, tokens, today)
+    # «С понедельника на среду»: нужна новая дата, старую убираем до разбора.
+    target = MOVED_FROM_RE.sub("на ", lowered)
+    day = _find_day(target, re.findall(r"[^\W_]+", target, flags=re.UNICODE), today)
     return Slots(
         doctor_id=doctor_id,
         day=day,
-        at=_find_time(lowered),
+        at=_find_time(target),
         specialty_by_complaint=specialty_by_complaint,
         pain=bool(PAIN_RE.search(lowered)),
         bad_date=day is None and _has_date_attempt(lowered),

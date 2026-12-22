@@ -16,7 +16,7 @@ from voice.embeddings import embed as default_embed
 @dataclass(frozen=True)
 class Item:
     id: str
-    answer: str
+    answer: str | None  # None: готового ответа нет, похожие вопросы отвечает LLM
     examples: tuple[str, ...]
 
 
@@ -65,6 +65,6 @@ class Catalog:
     def match(self, text: str) -> Match:
         """Возвращает заготовку, если близость не ниже порога, иначе Match(None, score)."""
         item, score = self.scores([text])[0]
-        if score >= self.threshold:
+        if score >= self.threshold and item.answer is not None:
             return Match(item=item, score=score)
         return Match(item=None, score=score)
