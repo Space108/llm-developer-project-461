@@ -1,0 +1,25 @@
+"""Эмбеддинги вопросов через OpenAI-совместимый API (локально Ollama)."""
+
+from __future__ import annotations
+
+import numpy as np
+from openai import OpenAI
+
+from voice import config
+
+INSTRUCT = "Instruct: Найди типовой вопрос пациента стоматологии с тем же смыслом\nQuery: "
+
+
+def embed(texts: list[str]) -> np.ndarray:
+    """Возвращает нормированные к длине 1 векторы для каждого текста."""
+    if not texts:
+        return np.empty((0, 0), dtype=np.float32)
+
+    client = OpenAI(base_url=config.EMBED_BASE_URL, api_key=config.LLM_API_KEY)
+    response = client.embeddings.create(
+        model=config.EMBED_MODEL,
+        input=[INSTRUCT + text for text in texts],
+    )
+    vectors = np.array([item.embedding for item in response.data], dtype=np.float32)
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    return vectors / np.where(norms == 0, 1.0, norms)
