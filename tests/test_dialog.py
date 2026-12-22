@@ -223,6 +223,96 @@ def test_no_keeps_appointment_and_says_so(clinic):
     run(scenario)
 
 
+OFFER = "Запишите меня к Смирновой на 8 декабря в 11:00."
+
+
+@pytest.mark.parametrize("text", [
+    "Да нет, не надо.", "Да подождите.", "Да, но лучше в другой день.",
+    "Да, только не к Смирновой.", "Да, отменяйте.", "Да, запишите к Иванову.",
+    "Да, а какой у вас режим работы?", "Хорошо, я подумаю.",
+])
+def test_yes_with_addition_does_not_book(clinic, text):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say(text)
+        assert booked(clinic) == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("text", ["Давайте.", "Ага.", "Хорошо.", "Да, запишите меня."])
+def test_colloquial_yes_books(clinic, text):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say(text)
+        assert booked(clinic) == [("smirnova", "2026-12-08T11:00")]
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("text", ["Да подождите.", "Да, записывайте.", "Да нет, не надо."])
+def test_unclear_yes_does_not_cancel(clinic, text):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да.")
+        await talk.say("Отмените мою запись.")
+        await talk.say(text)
+        assert len(booked(clinic)) == 1
+
+    run(scenario)
+
+
+def test_yes_but_other_day_keeps_doctor_and_time(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        assert "На какой день" in (await talk.say("Да, но лучше в другой день."))["text"]
+        await talk.say("На 9 декабря.")
+        assert "Смирнова, 9 декабря в 11:00. Записать вас?" in talk.background()[-1]
+        await talk.say("Да.")
+        assert booked(clinic) == [("smirnova", "2026-12-09T11:00")]
+
+    run(scenario)
+
+
+def test_yes_but_other_time_keeps_doctor_and_day(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        assert (await talk.say("Да, но в другое время."))["source"] == "clarify"
+        await talk.say("В 15:00.")
+        assert "Смирнова, 8 декабря в 15:00. Записать вас?" in talk.background()[-1]
+
+    run(scenario)
+
+
+def test_yes_with_other_doctor_makes_new_offer(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да, запишите к Иванову.")
+        assert "Иванов, 8 декабря в 11:00. Записать вас?" in talk.background()[-1]
+
+    run(scenario)
+
+
+def test_question_after_yes_keeps_offer(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        log = await talk.say("Да, а какой у вас режим работы?")
+        assert log["source"] == "template"
+        await talk.say("Да.")
+        assert len(booked(clinic)) == 1
+
+    run(scenario)
+
+
+def test_thanks_after_booking_is_not_confirmation(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да.")
+        assert (await talk.say("Хорошо, спасибо."))["source"] == "generated"
+
+    run(scenario)
+
+
 def test_catalog_search_does_not_block_other_turns(clinic, monkeypatch):
     monkeypatch.setattr(FakeCatalog, "delay", 0.3)
 

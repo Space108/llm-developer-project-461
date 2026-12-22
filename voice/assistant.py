@@ -28,7 +28,7 @@ PHRASES = {
         "Уже выполняю. Дождитесь результата: если передумали, запись можно будет изменить."
     ),
     "confirm_nothing": "Сейчас нет действия, которое нужно подтвердить.",
-    "confirm_clarify": "Не расслышал. Скажите, пожалуйста, «да, записывайте» или «нет».",
+    "confirm_clarify": "Не понял вас. Скажите, пожалуйста, «да» или «нет».",
     "no_book": "Хорошо, не записываю.",
     "no_cancel": "Хорошо, запись остаётся.",
     "no_reschedule": "Хорошо, не переношу.",
@@ -43,6 +43,20 @@ OFFER_QUESTIONS = {
     "reschedule": "Перенести запись? Скажите «да, записывайте» или «нет».",
     "cancel": "Отменить запись? Скажите «да, отменяйте» или «нет».",
 }
+
+# Какая просьба внутри «да» не противоречит предложению: «да, отменяйте»
+# в ответ на «Записать вас?» согласием не считается.
+SAME_REQUEST = {
+    "book": (None, "book"),
+    "reschedule": (None, "book", "reschedule"),
+    "cancel": (None, "cancel"),
+}
+# Если подтверждать нечего, об этом говорим только на явный ответ,
+# а не на «хорошо, спасибо» в конце разговора.
+DIRECT_ANSWERS = ("да", "нет", "не", "подтверждаю", "записывайте", "согласен", "согласна")
+
+OTHER_DAY_RE = re.compile(r"\bдруг\w+\s+(?:день|дату|число)\b")
+OTHER_TIME_RE = re.compile(r"\bдруго\w+\s+время\b")
 
 NO_RECORDS = "У вас нет активных записей."
 SCHEDULE_FAILED = "Не удалось проверить расписание. Попробуйте, пожалуйста, позже."
@@ -233,38 +247,86 @@ class Assistant:
     async def _choose_reply(self, session_id: str, transcript: str) -> Reply:
         """Цепочка проверок: каждая либо отвечает, либо пропускает реплику дальше."""
         return (
-            self._confirmation(session_id, transcript)
+            await self._confirmation(session_id, transcript)
             or await self._action(session_id, transcript)
             or await self._question(transcript)
         )
 
-    def _confirmation(self, session_id: str, transcript: str) -> Reply | None:
+    async def _confirmation(self, session_id: str, transcript: str) -> Reply | None:
         """Ответ на предложение: «да», «нет» или неразборчивая короткая реплика."""
         session = self._session(session_id)
         pending = session.pending
         answer = actions.confirmation(transcript)
         action = actions.detect(transcript)
-        words = re.findall(r"[^\W_]+", transcript.lower())
+        words = actions.words(transcript)
 
         if answer == "no" and action is not None and "не" not in words:
             # «Нет, лучше запишите к Иванову»: это уже новая просьба, а не только отказ.
             return None
-        if answer == "yes" and pending is not None:
-            if not pending.confirmed:
-                pending.confirmed = True
-                self._spawn(self._execute_pending(session_id, pending))
-            return self._say("action", "confirm_yes")
+        if answer in ("yes", "partial") and pending is not None:
+            return await self._consent(session_id, pending, transcript, answer)
         if answer == "no" and pending is not None and pending.confirmed:
             return self._say("clarify", "confirm_running")
         if answer == "no" and (pending or session.draft):
             kind = pending.kind if pending else session.draft.action
             session.pending = session.draft = None
             return self._say("action", f"no_{kind}")
-        if answer is not None:
-            return self._say("clarify", "confirm_nothing")
+        if answer in ("yes", "no"):
+            if words[0] in DIRECT_ANSWERS:
+                return self._say("clarify", "confirm_nothing")
+            return None
         if pending is not None and action is None and len(words) <= 2:
             return self._say("clarify", "confirm_clarify")
         return None
+
+    async def _consent(
+        self, session_id: str, pending: PendingAction, transcript: str, answer: str
+    ) -> Reply | None:
+        """Согласие: чистое выполняем, с добавкой - меняем предложение или переспрашиваем."""
+        if actions.detect(transcript) not in SAME_REQUEST[pending.kind]:
+            return None
+        if pending.kind == "cancel" and "записывайте" in actions.words(transcript):
+            return self._say("clarify", "confirm_clarify")
+        if answer == "yes":
+            if not pending.confirmed:
+                pending.confirmed = True
+                self._spawn(self._execute_pending(session_id, pending))
+            return self._say("action", "confirm_yes")
+        if pending.confirmed or "?" in transcript:
+            # «Да, а сколько это стоит?»: отвечаем на вопрос, предложение ждёт дальше.
+            return None
+        return await self._change_offer(session_id, pending, transcript)
+
+    async def _change_offer(
+        self, session_id: str, pending: PendingAction, transcript: str
+    ) -> Reply:
+        """«Да, но в другой день»: ищем заново, остальное берём из предложения."""
+        lowered = transcript.lower()
+        slots = parse_slots(transcript, self.doctors, self.today)
+        if pending.kind == "reschedule":
+            slots.doctor_id = None  # перенос всегда к тому же врачу
+        other_day = OTHER_DAY_RE.search(lowered) is not None
+        other_time = OTHER_TIME_RE.search(lowered) is not None
+        named = slots.doctor_id or slots.day or slots.at
+        negated = "не" in actions.words(transcript)
+        if pending.kind == "cancel" or negated or not (named or other_day or other_time):
+            return self._say("clarify", "confirm_clarify")
+
+        draft = BookingDraft(
+            action=pending.kind,
+            doctor_id=pending.doctor_id,
+            day=None if other_day else pending.start.date(),
+            at=None if other_time else pending.start.time(),
+        )
+        draft.merge(slots)
+        session = self._session(session_id)
+        session.draft = draft
+        request = session.new_request()
+        if other_time and slots.at is None:
+            return self._say("clarify", "ask_date" if draft.action == "book" else "ask_new_date")
+        if draft.action == "book":
+            return await self._book(session_id, draft, slots, request)
+        return self._reschedule(session_id, draft, slots, request)
 
     async def _action(self, session_id: str, transcript: str) -> Reply | None:
         """Запись, перенос или отмена, в том числе продолжение начатой просьбы."""

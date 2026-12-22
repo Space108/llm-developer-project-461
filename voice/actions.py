@@ -21,13 +21,56 @@ def detect(text: str) -> str | None:
     return None
 
 
+AGREE = frozenset(
+    "да ага угу давай давайте хорошо конечно верно правильно подтверждаю согласен согласна "
+    "подходит устраивает записывайте оформляйте переносите отменяйте".split()
+)
+# Слова, которые не меняют смысл согласия или отказа.
+FILLER = frozenset(
+    "ну вот так все это точно именно пожалуйста спасибо большое меня мне мою запись "
+    "запишите перенесите отмените".split()
+)
+# С этих слов отказ может начинаться: «да нет», «ну не надо», «я передумал».
+BEFORE_REFUSAL = frozenset("да ага ну ой я хорошо спасибо извините".split())
+# Отказ после «не», если в реплике больше ничего нет: «не хочу», «не записывайте».
+REFUSED = frozenset(
+    "надо нужно нужна хочу буду стоит подходит устраивает согласен согласна "
+    "записывайте записывать записываться оформляйте переносите переносить "
+    "отменяйте отменять".split()
+)
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))
+
+
 def confirmation(text: str) -> str | None:
-    """Распознаёт подтверждение или отказ: yes, no или None."""
-    tokens = re.findall(r"[^\W_]+", text.lower().replace("ё", "е"), flags=re.UNICODE)
-    if not tokens:
-        return None
-    if tokens[0] in ("да", "подтверждаю", "записывайте", "согласен", "согласна"):
-        return "yes"
-    if tokens[0] == "нет" or tokens[:2] == ["не", "надо"]:
+    """Распознаёт ответ на предложение: yes, no, partial или None.
+
+    yes - только согласие и ничего больше. Согласие с добавкой («да, но в другой
+    день») - это partial: менять по нему расписание нельзя.
+    """
+    tokens = words(text)
+    if _is_refusal(tokens):
         return "no"
-    return None
+    meaning = [token for token in tokens if token not in FILLER]
+    if not meaning or meaning[0] not in AGREE:
+        return None
+    return "yes" if AGREE.issuperset(meaning) else "partial"
+
+
+def _is_refusal(tokens: list[str]) -> bool:
+    start = 0
+    while start < len(tokens) and tokens[start] in BEFORE_REFUSAL:
+        start += 1
+    rest = tokens[start:]
+    if rest[:1] == ["нет"] or rest[:2] == ["не", "надо"]:
+        return True
+    if rest[:1] in (["передумал"], ["передумала"]):
+        return True
+    return (
+        len(rest) > 1
+        and rest[0] == "не"
+        and rest[1] in REFUSED
+        and (REFUSED | FILLER).issuperset(rest[2:])
+    )
