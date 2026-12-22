@@ -23,6 +23,11 @@ EMBED_MODEL = os.environ.get("EMBED_MODEL", "qwen3-embedding:0.6b")
 
 PIPER_VOICE = os.environ.get("PIPER_VOICE", str(ROOT / "models" / "ru_RU-denis-medium.onnx"))
 
+# По умолчанию синтез локальный (Piper). TTS_PROVIDER=edge включает онлайн-голос
+# Microsoft Edge TTS (нужен интернет и ffmpeg): звучит живее, подходит для проверки человеком.
+TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "piper")
+EDGE_VOICE = os.environ.get("EDGE_VOICE", "ru-RU-SvetlanaNeural")
+
 # Порог близости подбирает make threshold и пишет в data/threshold.txt.
 # Переменная MATCH_THRESHOLD нужна, только чтобы временно попробовать другое значение.
 THRESHOLD_FILE = DATA / "threshold.txt"

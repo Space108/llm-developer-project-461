@@ -101,6 +101,10 @@ def normalize(text: str) -> str:
     # 1. Блоки рассуждений LLM (<think>...</think>)
     result = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
 
+    # 1.5. Ударение в «стоит»: TTS без пометки читает стои́т вместо сто́ит (цена).
+    result = re.sub(r"\bсто(ит|ят)\b", r"сто'\1", result, flags=re.IGNORECASE)
+    result = result.replace("сто'", "сто\u0301")
+
     # 2. Простая markdown-разметка и переносы строк
     result = re.sub(r"^\s*#{1,6}\s+", "", result, flags=re.MULTILINE)
     result = re.sub(r"^\s*[-*•]\s+", "", result, flags=re.MULTILINE)

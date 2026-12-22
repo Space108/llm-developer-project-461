@@ -13,6 +13,7 @@ dependencies = [
     "piper-tts>=1.9",
     "num2words>=0.5.14",
     "pyyaml>=6.0",
+    "edge-tts>=7.4.2",
 ]
 
 [dependency-groups]

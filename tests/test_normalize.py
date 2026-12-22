@@ -11,7 +11,7 @@ def test_normalize_cabinet_example():
     src = "Ждём вас 5 декабря в 09:00, приём стоит 3 500 ₽."
     out = normalize(src)
     assert out == (
-        "Ждём вас пятого декабря в девять часов, приём стоит три тысячи пятьсот рублей."
+        "Ждём вас пятого декабря в девять часов, приём сто́ит три тысячи пятьсот рублей."
     )
     assert _has_no_digits_or_symbols(out)
 
@@ -50,3 +50,8 @@ def test_normalize_empty_think():
     assert normalize("<think>\n\n</think>Мы открыты с 9:00 до 20:00.") == (
         "Мы открыты с девять часов до двадцать часов."
     )
+
+
+def test_normalize_stress_on_stoit():
+    out = normalize("Сколько стоит чистка зубов?")
+    assert "сто́ит" in out
