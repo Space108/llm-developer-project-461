@@ -1,0 +1,157 @@
+"""Разбор просьбы о записи правилами: врач, дата и время из реплики."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, time, timedelta
+
+from voice.normalize import MONTHS_GEN
+
+MONTHS = {name: index + 1 for index, name in enumerate(MONTHS_GEN)}
+MONTHS_PATTERN = "|".join(MONTHS_GEN)
+
+# Основы слов дней недели: «сред» найдёт и «среду», и «среда».
+WEEKDAYS = (
+    (0, "понедельн"),
+    (1, "вторн"),
+    (2, "сред"),
+    (3, "четверг"),
+    (4, "пятниц"),
+    (5, "суббот"),
+    (6, "воскресень"),
+)
+
+
+@dataclass
+class Slots:
+    doctor_id: str | None = None
+    day: date | None = None
+    at: time | None = None
+
+
+def _word_forms(word: str) -> set[str]:
+    """Формы слова в разных падежах: Смирнова -> Смирновой, Смирнову."""
+    base = word.lower().replace("ё", "е")
+    forms = {base}
+    if base.endswith("а"):
+        stem = base[:-1]
+        forms.update({f"{stem}а", f"{stem}ой", f"{stem}у", f"{stem}ою", f"{stem}е"})
+    elif base.endswith("я"):
+        stem = base[:-1]
+        forms.update({f"{stem}я", f"{stem}и", f"{stem}ю", f"{stem}ей"})
+    else:
+        forms.update({f"{base}а", f"{base}у", f"{base}ом", f"{base}е"})
+    return forms
+
+
+def _find_doctor(tokens: list[str], doctors: list[dict]) -> str | None:
+    # Сначала фамилии, потом специальности: «к хирургу Иванову» называет обоих.
+    for doctor in doctors:
+        name_parts = (doctor.get("name") or "").split()
+        surname = doctor.get("surname") or (name_parts[-1] if name_parts else "")
+        if surname and set(tokens) & _word_forms(surname):
+            return doctor["id"]
+    for doctor in doctors:
+        specialty = doctor.get("specialty") or ""
+        if specialty and set(tokens) & _word_forms(specialty):
+            return doctor["id"]
+    return None
+
+
+def _make_day(year: int, month: int, day_number: int, today: date,
+              explicit_year: bool = False) -> date | None:
+    try:
+        candidate = date(year, month, day_number)
+    except ValueError:
+        return None
+    if not explicit_year and candidate < today:
+        try:
+            candidate = candidate.replace(year=year + 1)
+        except ValueError:
+            return None
+    return candidate
+
+
+def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
+    dot = re.search(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b", lowered)
+    if dot:
+        day_number, month = int(dot.group(1)), int(dot.group(2))
+        year = int(dot.group(3)) if dot.group(3) else today.year
+        return _make_day(year, month, day_number, today, explicit_year=bool(dot.group(3)))
+
+    named = re.search(rf"\b(\d{{1,2}})(?:-е|е|й|х)?\s+({MONTHS_PATTERN})\b", lowered)
+    if named:
+        return _make_day(
+            today.year, MONTHS[named.group(2).lower()], int(named.group(1)), today
+        )
+
+    # «Послезавтра» проверяем раньше «завтра» - оно содержится в длинном слове.
+    if "послезавтра" in lowered:
+        return today + timedelta(days=2)
+    if "завтра" in lowered:
+        return today + timedelta(days=1)
+    if "сегодня" in lowered:
+        return today
+
+    for token in tokens:
+        for weekday, stem in WEEKDAYS:
+            if token.startswith(stem):
+                delta = (weekday - today.weekday()) % 7
+                return today + timedelta(days=delta)
+    return None
+
+
+def _with_meridiem(hour: int, suffix: str | None) -> int:
+    if suffix in ("дня", "вечера") and hour < 12:
+        return hour + 12
+    if suffix in ("утра", "ночи") and hour == 12:
+        return 0
+    return hour
+
+
+def _find_time(lowered: str) -> time | None:
+    match = re.search(r"\b(\d{1,2}):(\d{2})\b", lowered)
+    if match:
+        try:
+            return time(int(match.group(1)), int(match.group(2)))
+        except ValueError:
+            return None
+
+    match = re.search(
+        r"\b(\d{1,2})(?:\s*(?:часа|часов))?\s+(утра|дня|вечера|ночи)\b", lowered
+    )
+    if match:
+        hour = _with_meridiem(int(match.group(1)), match.group(2))
+        try:
+            return time(hour)
+        except ValueError:
+            return None
+
+    match = re.search(r"\b(\d{1,2})\s*(?:часа|часов)\b", lowered)
+    if match:
+        try:
+            return time(int(match.group(1)))
+        except ValueError:
+            return None
+
+    for match in re.finditer(r"\bв\s+(\d{1,2})\b", lowered):
+        following = lowered[match.end():].strip().split()
+        if following and following[0].strip(".,") in MONTHS:
+            continue
+        try:
+            return time(int(match.group(1)))
+        except ValueError:
+            continue
+    return None
+
+
+def parse(text: str, doctors: list[dict], today: date) -> Slots:
+    """Разбирает реплику на врача, дату и время; отсутствующие части пустые."""
+    lowered = text.lower().replace("ё", "е")
+    tokens = re.findall(r"[^\W_]+", lowered, flags=re.UNICODE)
+    return Slots(
+        doctor_id=_find_doctor(tokens, doctors),
+        day=_find_day(lowered, tokens, today),
+        at=_find_time(lowered),
+    )

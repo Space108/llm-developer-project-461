@@ -17,6 +17,9 @@ from piper_tts import PiperVoice
 
 from voice import config
 
+EDGE_TIMEOUT_SECONDS = 4.0
+EDGE_ATTEMPTS = 2
+
 
 @lru_cache(maxsize=1)
 def _load_voice(path: str) -> PiperVoice:
@@ -45,16 +48,20 @@ async def _edge_mp3(text: str) -> bytes:
 def _synthesize_edge(text: str) -> bytes:
     """Edge TTS отдаёт MP3, конвертируем в WAV через ffmpeg (нужен в PATH).
 
-    Сервис периодически закрывает соединение до аудио, поэтому повторяем запрос;
-    если все попытки не вышли, озвучивает локальный Piper, лишь бы не молчать.
+    Сервис периодически закрывает соединение до аудио или молчит без ответа,
+    поэтому каждую попытку ограничиваем таймаутом, а если все попытки не вышли,
+    озвучивает локальный Piper, лишь бы не молчать.
     """
     last_error: Exception | None = None
-    for attempt in range(4):
+    for attempt in range(EDGE_ATTEMPTS):
         try:
-            mp3 = asyncio.run(_edge_mp3(text))
+            mp3 = asyncio.run(
+                asyncio.wait_for(_edge_mp3(text), timeout=EDGE_TIMEOUT_SECONDS)
+            )
         except Exception as error:  # noqa: BLE001 - повторяем сетевой запрос целиком
             last_error = error
-            time.sleep(1 + attempt)
+            if attempt + 1 < EDGE_ATTEMPTS:
+                time.sleep(1)
             continue
         finished = subprocess.run(
             ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "wav", "pipe:1"],
