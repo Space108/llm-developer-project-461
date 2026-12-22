@@ -376,7 +376,7 @@ class Assistant:
                 if free:
                     pending = self._offer("book", draft.doctor_id, nearest(free, at))
                     break
-        except Exception:  # noqa: BLE001 - пациенту всё равно нужен ответ в фоне
+        except Exception:  # пациенту всё равно нужен ответ в фоне
             text = SCHEDULE_FAILED
         else:
             if pending is None:
@@ -394,7 +394,7 @@ class Assistant:
         pending = None
         try:
             record = await self._last_record(session_id)
-        except Exception:  # noqa: BLE001 - сообщаем пациенту, не молчим
+        except Exception:  # сообщаем пациенту, не молчим
             text = "Не удалось проверить ваши записи. Попробуйте, пожалуйста, позже."
         else:
             if record is None:
@@ -415,7 +415,7 @@ class Assistant:
             record = await self._last_record(session_id)
             if record is not None:
                 free = await clinic.get_free_slots(record["doctor_id"], day)
-        except Exception:  # noqa: BLE001 - сообщаем пациенту, не молчим
+        except Exception:  # сообщаем пациенту, не молчим
             text = SCHEDULE_FAILED
         else:
             if record is None:
@@ -438,7 +438,7 @@ class Assistant:
         async with session.lock:
             try:
                 text = await self._apply(session_id, pending)
-            except Exception:  # noqa: BLE001 - сообщаем пациенту о сбое, не молчим
+            except Exception:  # сообщаем пациенту о сбое, не молчим
                 text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
             finally:
                 if session.pending is pending:

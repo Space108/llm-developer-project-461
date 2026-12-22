@@ -167,5 +167,4 @@ def normalize(text: str) -> str:
     result = re.sub(r"\b\d{1,3}(?:[\s\u00a0]\d{3})+\b|\b\d+\b", _replace_integer, result)
 
     # 10. Убрать лишние пробелы
-    result = re.sub(r"\s+", " ", result).strip()
-    return result
+    return re.sub(r"\s+", " ", result).strip()

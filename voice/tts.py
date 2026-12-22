@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import subprocess
 import time
 import wave
@@ -16,6 +17,8 @@ from functools import lru_cache
 from piper_tts import PiperVoice
 
 from voice import config
+
+logger = logging.getLogger(__name__)
 
 EDGE_TIMEOUT_SECONDS = 4.0
 EDGE_ATTEMPTS = 2
@@ -58,7 +61,7 @@ def _synthesize_edge(text: str) -> bytes:
             mp3 = asyncio.run(
                 asyncio.wait_for(_edge_mp3(text), timeout=EDGE_TIMEOUT_SECONDS)
             )
-        except Exception as error:  # noqa: BLE001 - повторяем сетевой запрос целиком
+        except Exception as error:  # повторяем сетевой запрос целиком
             last_error = error
             if attempt + 1 < EDGE_ATTEMPTS:
                 time.sleep(1)
@@ -70,7 +73,7 @@ def _synthesize_edge(text: str) -> bytes:
             check=True,
         )
         return finished.stdout
-    print(f"Edge TTS недоступен ({last_error}), fallback на Piper")
+    logger.warning("Edge TTS недоступен (%s), озвучивает Piper", last_error)
     return _synthesize_piper(text)
 
 
