@@ -160,3 +160,17 @@ def test_reschedule_ordinal_and_numeric_dates_take_destination():
 
 def test_weekday_is_not_a_prefix_of_unrelated_words():
     assert parse("Средства оплаты", DOCTORS, TODAY).day is None
+
+
+def test_short_numeric_year_is_explicit_and_never_ignored():
+    assert parse("На 7.12.27", DOCTORS, TODAY).day == date(2027, 12, 7)
+    assert parse("На 30.11.26", DOCTORS, TODAY).bad_date
+    assert parse("На 7.12.2", DOCTORS, TODAY).bad_date
+    assert parse("Перенесите с 7.12.26 на 10.12.27", DOCTORS, TODAY).day == date(2027, 12, 10)
+
+
+def test_colon_time_with_meridiem():
+    assert parse("В 4:30 дня", DOCTORS, TODAY).at == time(16, 30)
+    assert parse("В 5:15 вечера", DOCTORS, TODAY).at == time(17, 15)
+    assert parse("В 4:30 утра", DOCTORS, TODAY).at == time(4, 30)
+    assert parse("В 25:30 дня", DOCTORS, TODAY).bad_time

@@ -30,10 +30,11 @@ ORDINAL_SUFFIX = r"(?:-?(?:го|е|й|х|ое))?"
 DATE_ATOM = (
     rf"(?:\d{{1,2}}{ORDINAL_SUFFIX}\s+(?:{MONTHS_PATTERN})"
     r"(?:\s+\d{4}(?:\s+года)?)?"
-    rf"|\d{{1,2}}\.\d{{1,2}}(?:\.\d{{4}})?"
+    r"|\d{1,2}\.\d{1,2}(?:\.(?:\d{4}|\d{2}))?"
     rf"|(?:{'|'.join(WEEKDAYS)})"
     r"|сегодня|завтра|послезавтра)"
 )
+DOT_DATE_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?\b")
 MOVED_FROM_RE = re.compile(
     rf"\bсо?\s+{DATE_ATOM}\b(?:\s+[^ ]+){{0,6}}?\s+на\s+"
 )
@@ -142,11 +143,20 @@ def _make_day(year: int, month: int, day_number: int, today: date) -> date | Non
 
 
 def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
-    dot = re.search(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b", lowered)
+    dot = DOT_DATE_RE.search(lowered)
     if dot:
-        day_number, month = int(dot.group(1)), int(dot.group(2))
-        year = int(dot.group(3)) if dot.group(3) else today.year
-        return _make_day(year, month, day_number, today)
+        day_number, month, year_text = dot.groups()
+        if len(day_number) > 2 or len(month) > 2:
+            return None
+        if year_text is None:
+            year = today.year
+        elif len(year_text) == 2:
+            year = 2000 + int(year_text)
+        elif len(year_text) == 4:
+            year = int(year_text)
+        else:
+            return None
+        return _make_day(year, int(month), int(day_number), today)
 
     named = re.search(
         rf"\b(\d{{1,2}}){ORDINAL_SUFFIX}\s+({MONTHS_PATTERN})\b"
@@ -189,10 +199,11 @@ def _clinic_hour(hour: int) -> int:
 
 def _find_time(lowered: str) -> tuple[time | None, bool]:
     """Отличаем отсутствующее время от явно названного, но неверного."""
-    match = re.search(r"\b(\d+):(\d+)\b", lowered)
+    match = re.search(r"\b(\d+):(\d+)(?:\s+(утра|дня|вечера|ночи))?\b", lowered)
     if match:
         try:
-            return time(int(match.group(1)), int(match.group(2))), False
+            hour = _with_meridiem(int(match.group(1)), match.group(3))
+            return time(hour, int(match.group(2))), False
         except (ValueError, OverflowError):
             return None, True
 
@@ -238,7 +249,7 @@ def _find_by_complaint(lowered: str, doctors: list[dict]) -> tuple[str | None, s
 def _has_date_attempt(lowered: str) -> bool:
     if re.search(rf"\b({MONTHS_PATTERN})\b", lowered):
         return True
-    if re.search(r"\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b", lowered):
+    if DOT_DATE_RE.search(lowered):
         return True
     return "числ" in lowered
 

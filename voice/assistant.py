@@ -34,6 +34,12 @@ PHRASES = {
     "confirm_clarify": "Не понял вас. Скажите, пожалуйста, «да» или «нет».",
     "offer_interrupted": "Не понял вас. Если хотите продолжить, уточните просьбу.",
     "no_action": "Хорошо, ничего не меняю.",
+    "uncertain": (
+        "Не удалось подтвердить результат в клинике. "
+        "Не повторяйте запись, пожалуйста, уточните у администратора."
+    ),
+    "audio_failed": "Озвучить ответ не удалось. Пожалуйста, прочитайте текст на экране.",
+    "offer_audio_failed": "Озвучить предложение не удалось. Пожалуйста, повторите просьбу.",
     "no_book": "Хорошо, не записываю.",
     "no_cancel": "Хорошо, запись остаётся.",
     "no_reschedule": "Хорошо, не переношу.",
@@ -137,6 +143,7 @@ class Session:
     # Номер последней просьбы: по нему отбрасываем результат устаревшего поиска.
     request: int = 0
     searching: bool = False
+    uncertain: PendingAction | None = None
     # Просьба, пришедшая во время оформления, ждёт его конца и видит свежие записи.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -285,6 +292,18 @@ class Assistant:
         """Цепочка проверок: каждая либо отвечает, либо пропускает реплику дальше."""
         if actions.is_question(transcript):
             return await self._question(session_id, transcript)
+        session = self._session(session_id)
+        if session.uncertain is not None and (
+            actions.request_kind(transcript) is not None
+            or actions.confirmation(transcript) in ("yes", "partial")
+        ):
+            async with session.lock:
+                if session.uncertain is None:
+                    return self._say("clarify", "confirm_nothing")
+                result = await self._reconcile_uncertain(session_id)
+            if result is not None:
+                return await self._say_live("action", result)
+            return self._say("clarify", "uncertain")
         if actions.conflicting_commands(actions.words(transcript)):
             self._interrupt_offer(session_id)
             return self._say("clarify", "offer_interrupted")
@@ -574,9 +593,18 @@ class Assistant:
     def _say(self, source: str, key: str) -> Reply:
         return Reply(source, self._canned[key])
 
+    async def _render_speech(self, text: str) -> tuple[Speech, bool]:
+        try:
+            return await asyncio.to_thread(make_speech, text), True
+        except Exception:
+            logger.exception("Не удалось озвучить ответ")
+            fallback = self._canned["audio_failed"]
+            # Текст результата не теряем даже при отказе динамического TTS.
+            return Speech(text, fallback.tts_text, fallback.audio), False
+
     async def _say_live(self, source: str, text: str) -> Reply:
         started = time.perf_counter()
-        speech = await asyncio.to_thread(make_speech, text)
+        speech, _ = await self._render_speech(text)
         return Reply(source, speech, tts_calls=1, tts_ms=elapsed_ms(started))
 
     # --- фоновые задачи
@@ -658,9 +686,16 @@ class Assistant:
         """Выполнить подтверждённое действие: запись, перенос или отмену."""
         session = self._session(session_id)
         async with session.lock:
+            if not pending.confirmed:
+                return
+            if session.uncertain is not None:
+                if session.pending is pending:
+                    session.pending = None
+                await self._push_background(session_id, PHRASES["uncertain"])
+                return
             request = session.request
             try:
-                text = await self._apply(session_id, pending)
+                text = await self._apply_with_retry(session_id, pending)
             except httpx.HTTPStatusError as error:
                 if error.response.status_code == 409 and pending.kind in ("book", "reschedule"):
                     if session.pending is pending:
@@ -670,9 +705,14 @@ class Assistant:
                     else:
                         await self._push_background(session_id, "Предложенное время уже занято.")
                     return
-                text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
-            except Exception:  # сообщаем пациенту о сбое, не молчим
-                text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
+                if error.response.status_code >= 500:
+                    text = await self._after_uncertain_write(session_id, pending)
+                else:
+                    text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
+            except Exception:
+                # Ответ мог потеряться уже после изменения расписания.
+                logger.exception("Не удалось подтвердить результат операции")
+                text = await self._after_uncertain_write(session_id, pending)
             finally:
                 if session.pending is pending:
                     session.pending = None
@@ -709,6 +749,63 @@ class Assistant:
         if not published:
             await self._push_background(session_id, "Предложенное время уже занято.")
 
+    async def _apply_with_retry(self, session_id: str, pending: PendingAction) -> str:
+        """Один повтор исходной операции, не новая запись с другим ключом."""
+        try:
+            return await self._apply(session_id, pending)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code < 500:
+                raise
+        except httpx.TransportError:
+            pass
+        return await self._apply(session_id, pending)
+
+    async def _after_uncertain_write(self, session_id: str, pending: PendingAction) -> str:
+        session = self._session(session_id)
+        session.uncertain = pending
+        result = await self._reconcile_uncertain(session_id)
+        if result is not None:
+            return result
+        # До сверки результата не разрешаем новую мутацию даже с другим ключом.
+        if session.pending is not None and session.pending is not pending:
+            session.pending.confirmed = False
+        session.draft = None
+        session.new_request()
+        return PHRASES["uncertain"]
+
+    async def _reconcile_uncertain(self, session_id: str) -> str | None:
+        """Только чтение: проверяем, достигнут ли исходный результат операции."""
+        session = self._session(session_id)
+        pending = session.uncertain
+        if pending is None:
+            return None
+        try:
+            records = await clinic.list_appointments(session_id)
+            if pending.kind == "cancel":
+                achieved = not any(record["id"] == pending.appointment_id for record in records)
+            else:
+                achieved = any(
+                    record["doctor_id"] == pending.doctor_id
+                    and datetime.fromisoformat(record["start"]) == pending.start
+                    and (pending.kind == "book" or record["id"] == pending.appointment_id)
+                    for record in records
+                )
+        except Exception:
+            logger.exception("Не удалось сверить результат операции")
+            return None
+        if not achieved:
+            return None
+        session.uncertain = None
+        return self._result_phrase(pending)
+
+    @staticmethod
+    def _result_phrase(pending: PendingAction) -> str:
+        if pending.kind == "cancel":
+            return "Готово! Запись отменена."
+        if pending.kind == "reschedule":
+            return f"Готово! Запись перенесена: {pending.summary}."
+        return f"Готово! Вы записаны: {pending.summary}."
+
     async def _apply(self, session_id: str, pending: PendingAction) -> str:
         """Меняет расписание в клинике и возвращает фразу о результате."""
         if pending.kind == "cancel":
@@ -718,17 +815,17 @@ class Assistant:
                 # Запись уже отменена: для пациента результат тот же.
                 if error.response.status_code != 404:
                     raise
-            return "Готово! Запись отменена."
+            return self._result_phrase(pending)
         if pending.kind == "reschedule":
             await clinic.reschedule_appointment(pending.appointment_id, pending.start)
-            return f"Готово! Запись перенесена: {pending.summary}."
+            return self._result_phrase(pending)
         await clinic.create_appointment(
             patient=session_id,
             doctor_id=pending.doctor_id,
             start=pending.start,
             idempotency_key=pending.idempotency_key,
         )
-        return f"Готово! Вы записаны: {pending.summary}."
+        return self._result_phrase(pending)
 
     async def _push_background(
         self,
@@ -740,8 +837,17 @@ class Assistant:
         draft: BookingDraft | None = None,
     ) -> bool:
         """Фоновое сообщение; предложение начинает ждать «да» вместе с ним."""
-        speech = await asyncio.to_thread(make_speech, text)
+        speech, voiced = await self._render_speech(text)
         session = self._session(session_id)
+        if pending is not None and not voiced:
+            # Если пациент не услышал условия, согласие принимать нельзя.
+            if pending.kind != "cancel":
+                draft = BookingDraft(
+                    action=pending.kind, doctor_id=pending.doctor_id,
+                    day=pending.start.date(), at=pending.start.time(),
+                )
+            pending = None
+            speech = self._canned["offer_audio_failed"]
         if request is not None:
             if request != session.request:
                 return False
@@ -753,7 +859,7 @@ class Assistant:
             {
                 "kind": "background",
                 "turn_id": message_id,
-                "text": text,
+                "text": speech.text,
                 "tts_text": speech.tts_text,
                 "audio_url": self._store_audio(message_id, speech.audio),
                 "at": time.time(),

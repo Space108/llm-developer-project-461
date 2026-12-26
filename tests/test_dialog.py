@@ -853,3 +853,131 @@ def test_two_patients_compete_for_slot_through_http_endpoints(monkeypatch):
             assert len(await real_clinic.list_appointments(winner)) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("lost_responses", [1, 2])
+def test_lost_post_response_retries_same_key_and_reconciles(monkeypatch, lost_responses):
+    from stand import server
+    from voice import clinic as real_clinic
+
+    monkeypatch.setenv("CLINIC_TODAY", "2026-12-01")
+    monkeypatch.setattr(server, "DELAY", 0)
+    monkeypatch.setattr(server, "appointments", {})
+    monkeypatch.setattr(server, "by_key", {})
+    monkeypatch.setattr(module, "make_recognizer", FakeRecognizer)
+    monkeypatch.setattr(module, "Catalog", FakeCatalog)
+    monkeypatch.setattr(module, "synthesize", lambda text: b"wav")
+    monkeypatch.setattr(module.llm, "answer", lambda question, facts: ("Ответ LLM.", 3))
+
+    def stand_client():
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://clinic",
+        )
+
+    monkeypatch.setattr(real_clinic, "_client", stand_client)
+    original_create = real_clinic.create_appointment
+    keys = []
+
+    async def lose_response(patient, doctor_id, start, idempotency_key):
+        keys.append(idempotency_key)
+        result = await original_create(patient, doctor_id, start, idempotency_key)
+        if len(keys) <= lost_responses:
+            raise httpx.ReadTimeout("Ответ потерян после записи")
+        return result
+
+    monkeypatch.setattr(real_clinic, "create_appointment", lose_response)
+
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да")
+        assert len(keys) == 2 and keys[0] == keys[1]
+        assert len(await real_clinic.list_appointments("p1")) == 1
+        assert talk.bot.sessions["p1"].uncertain is None
+        assert "Готово! Вы записаны" in talk.background()[-1]
+        await talk.say("Да")
+        assert len(await real_clinic.list_appointments("p1")) == 1
+
+    run(scenario)
+
+
+def test_unresolved_write_blocks_new_mutation_until_verified(clinic, monkeypatch):
+    attempted = []
+
+    async def fail_create(patient, doctor_id, start, idempotency_key):
+        attempted.append(idempotency_key)
+        raise httpx.ReadTimeout("Результат неизвестен")
+
+    monkeypatch.setattr(clinic, "create_appointment", fail_create)
+
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да")
+        session = talk.bot.sessions["p1"]
+        assert session.uncertain is not None
+        assert len(attempted) == 2 and attempted[0] == attempted[1]
+        assert "Не удалось подтвердить" in talk.background()[-1]
+        await talk.say(OFFER)
+        await talk.say("Да")
+        assert len(attempted) == 2
+        assert session.pending is None
+        # Клиника позже подтверждает выполнение, без нового POST.
+        p = session.uncertain
+        clinic.records.append({
+            "id": "restored", "patient": "p1", "doctor_id": p.doctor_id,
+            "start": p.start.isoformat(timespec="minutes"),
+        })
+        result = await talk.say(OFFER)
+        assert "Готово! Вы записаны" in result["text"]
+        assert session.uncertain is None
+        assert len(clinic.records) == 1
+        assert len(attempted) == 2
+
+    run(scenario)
+
+
+def test_tts_failure_after_write_preserves_result_message(clinic, monkeypatch):
+    async def scenario(talk):
+        await talk.say(OFFER)
+
+        def fail_result(text):
+            if "Готово" in text:
+                raise RuntimeError("Piper unavailable")
+            return b"wav"
+
+        monkeypatch.setattr(module, "synthesize", fail_result)
+        await talk.say("Да")
+        assert len(booked(clinic)) == 1
+        message = talk.bot.get_messages("p1")[-1]
+        assert "Готово! Вы записаны" in message["text"]
+        assert "Озвучить ответ не удалось" in message["tts_text"]
+        assert message["audio_url"]
+
+    run(scenario)
+
+
+def test_failed_offer_audio_cannot_be_confirmed(clinic, monkeypatch):
+    async def scenario(talk):
+        monkeypatch.setattr(module, "synthesize", lambda text: (_ for _ in ()).throw(
+            RuntimeError("Piper unavailable")
+        ))
+        await talk.say(OFFER)
+        assert "Озвучить предложение не удалось" in talk.background()[-1]
+        assert talk.bot.sessions["p1"].pending is None
+        await talk.say("Да")
+        assert not booked(clinic)
+
+    run(scenario)
+
+
+def test_generated_answer_falls_back_to_cached_audio(clinic, monkeypatch):
+    async def scenario(talk):
+        def fail(text):
+            raise RuntimeError("Piper unavailable")
+
+        monkeypatch.setattr(module, "synthesize", fail)
+        log = await talk.say("Что делать с брекетами?")
+        assert log["text"] == "Ответ LLM."
+        assert "Озвучить ответ не удалось" in log["tts_text"]
+        assert talk.bot.get_messages("p1")[-1]["audio_url"]
+
+    run(scenario)
