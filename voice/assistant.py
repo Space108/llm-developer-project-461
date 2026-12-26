@@ -17,7 +17,7 @@ from voice import actions, clinic, llm
 from voice.asr import make_recognizer
 from voice.catalog import Catalog, Match
 from voice.normalize import MONTHS_GEN, normalize
-from voice.slots import Slots
+from voice.slots import Slots, is_complaint, is_slot_reply
 from voice.slots import parse as parse_slots
 from voice.tts import synthesize
 
@@ -33,6 +33,7 @@ PHRASES = {
     "confirm_nothing": "Сейчас нет действия, которое нужно подтвердить.",
     "confirm_clarify": "Не понял вас. Скажите, пожалуйста, «да» или «нет».",
     "offer_interrupted": "Не понял вас. Если хотите продолжить, уточните просьбу.",
+    "no_action": "Хорошо, ничего не меняю.",
     "no_book": "Хорошо, не записываю.",
     "no_cancel": "Хорошо, запись остаётся.",
     "no_reschedule": "Хорошо, не переношу.",
@@ -135,6 +136,7 @@ class Session:
     draft: BookingDraft | None = None
     # Номер последней просьбы: по нему отбрасываем результат устаревшего поиска.
     request: int = 0
+    searching: bool = False
     # Просьба, пришедшая во время оформления, ждёт его конца и видит свежие записи.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -142,6 +144,7 @@ class Session:
     def new_request(self) -> int:
         """Новая просьба снимает прежнее предложение: «да» относится только к ней."""
         self.pending = None
+        self.searching = False
         self.request += 1
         return self.request
 
@@ -282,6 +285,9 @@ class Assistant:
         """Цепочка проверок: каждая либо отвечает, либо пропускает реплику дальше."""
         if actions.is_question(transcript):
             return await self._question(session_id, transcript)
+        if actions.conflicting_commands(actions.words(transcript)):
+            self._interrupt_offer(session_id)
+            return self._say("clarify", "offer_interrupted")
         return (
             await self._confirmation(session_id, transcript, offered)
             or await self._action(session_id, transcript)
@@ -310,34 +316,48 @@ class Assistant:
         session = self._session(session_id)
         pending = session.pending
         answer = actions.confirmation(transcript)
-        action = actions.detect(transcript)
+        action = actions.request_kind(transcript)
         words = actions.words(transcript)
 
-        if answer == "no" and action is not None and "не" not in words:
+        if answer == "no" and action is not None and "лучше" in words and "не" not in words:
             # «Нет, лучше запишите к Иванову»: это уже новая просьба, а не только отказ.
             return None
-        if answer in ("yes", "partial", "no") and pending is not None and pending is not offered:
+        if answer in ("yes", "partial") and pending is not None and pending is not offered:
             # Пока шло распознавание, могло появиться ещё не услышанное предложение.
             return self._say("clarify", "confirm_clarify")
         if answer in ("yes", "partial") and pending is not None:
             return await self._consent(session_id, pending, transcript, answer)
         if answer == "no" and pending is not None and pending.confirmed:
             return self._say("clarify", "confirm_running")
-        if answer == "no" and (pending or session.draft):
-            kind = pending.kind if pending else session.draft.action
+        if answer == "no":
+            # Отказ снимает также ещё не опубликованный поиск. Не нужно ждать
+            # появления предложения, чтобы отказаться от него.
+            kind = (
+                pending.kind if pending else session.draft.action if session.draft
+                else actions.detect(transcript)
+            )
             session.draft = None
             session.new_request()
-            return self._say("action", f"no_{kind}")
+            return self._say("action", f"no_{kind}" if kind else "no_action")
+        if answer == "yes" and pending is None and session.searching:
+            return self._say("clarify", "confirm_clarify")
         if answer == "yes" and pending is None and action is not None:
-            # «Да, запишите меня» без предложения — начало новой записи.
+            # «Да, записывайте» без предложения — начало новой записи.
             return None
-        if answer in ("yes", "no"):
+        if answer == "yes":
             if words[0] in DIRECT_ANSWERS:
                 return self._say("clarify", "confirm_nothing")
             return None
-        if pending is not None and not pending.confirmed and action is None:
+        if (
+            pending is not None and not pending.confirmed and action is None
+            and is_slot_reply(transcript, self.doctors)
+        ):
             slots = parse_slots(transcript, self.doctors, self.today)
-            if slots.day or slots.at or slots.bad_date or slots.bad_time:
+            if (
+                slots.doctor_id or slots.day or slots.at or slots.bad_date or slots.bad_time
+                or OTHER_DAY_RE.search(transcript.lower())
+                or OTHER_TIME_RE.search(transcript.lower())
+            ):
                 return await self._change_offer(session_id, pending, transcript)
         if pending is not None and action is None and len(words) <= 2:
             # «Цена консультации» может прийти без знака вопроса. Сначала
@@ -354,9 +374,7 @@ class Assistant:
     ) -> Reply | None:
         """Согласие: чистое выполняем, с добавкой - меняем предложение или переспрашиваем."""
         words = actions.words(transcript)
-        if actions.conflicting_commands(words) or (
-            pending.kind == "cancel" and actions.BOOK_COMMANDS.intersection(words)
-        ):
+        if pending.kind == "cancel" and actions.BOOK_COMMANDS.intersection(words):
             self._interrupt_offer(session_id)
             return self._say("clarify", "offer_interrupted")
         if actions.detect(transcript) not in SAME_REQUEST[pending.kind]:
@@ -376,6 +394,11 @@ class Assistant:
     ) -> Reply:
         """«Да, но в другой день»: ищем заново, остальное берём из предложения."""
         lowered = transcript.lower()
+        if not is_slot_reply(transcript, self.doctors):
+            if (actions.AGREE | actions.FILLER).issuperset(actions.words(transcript)):
+                return self._say("clarify", "confirm_clarify")
+            self._interrupt_offer(session_id)
+            return self._say("clarify", "offer_interrupted")
         slots = parse_slots(transcript, self.doctors, self.today)
         if pending.kind == "reschedule":
             slots.doctor_id = None  # перенос всегда к тому же врачу
@@ -419,32 +442,35 @@ class Assistant:
     async def _action(self, session_id: str, transcript: str) -> Reply | None:
         """Запись, перенос или отмена, в том числе продолжение начатой просьбы."""
         session = self._session(session_id)
-        action = actions.detect(transcript)
+        action = actions.request_kind(transcript)
         draft = session.draft
         kind = action or (draft.action if draft else None)
 
         if kind == "cancel":
             session.draft = None
-            self._spawn(self._prepare_cancel(session_id, session.new_request()))
+            request = session.new_request()
+            session.searching = True
+            self._spawn(self._prepare_cancel(session_id, request))
             return self._say("action", "checking")
         if kind is None or self.today is None:
             return None
 
         slots = parse_slots(
-            transcript, self.doctors, self.today,
-            use_complaints=kind == "book" and (
-                action is not None or draft is None or draft.doctor_id is None
-            ),
+            transcript, self.doctors, self.today, use_complaints=kind == "book"
         )
-        if action is None and slots == Slots():
-            # Черновик после смены темы не может сам начать новый поиск.
-            # На «не знаю», когда выбираем врача, повторяем вопрос со списком.
+        if action is None:
+            complaint = is_complaint(transcript, slots)
             if not (
-                draft is not None
-                and draft.doctor_id is None
-                and re.search(r"\bне знаю\b", transcript.lower())
+                (slots != Slots() and is_slot_reply(transcript, self.doctors))
+                or complaint
+                or (draft is not None and draft.doctor_id is None
+                    and re.search(r"\bне знаю\b", transcript.lower()))
             ):
                 return await self._question(session_id, transcript)
+            # Жалоба не заменяет врача, которого пациент уже явно выбрал.
+            if draft is not None and draft.doctor_id is not None and slots.specialty_by_complaint:
+                slots.doctor_id = None
+                slots.specialty_by_complaint = None
 
         if draft is None or draft.action != kind:
             draft = BookingDraft(action=kind)
@@ -482,6 +508,7 @@ class Assistant:
             )
         else:
             reply = self._say("action", "checking")
+        self._session(session_id).searching = True
         self._spawn(self._offer_slot(session_id, replace(draft), request))
         return reply
 
@@ -495,6 +522,7 @@ class Assistant:
             )
         if draft.day is None:
             return self._say("clarify", "ask_new_date")
+        self._session(session_id).searching = True
         self._spawn(self._prepare_reschedule(session_id, draft.day, draft.at, request))
         return self._say("action", "checking")
 
@@ -513,7 +541,9 @@ class Assistant:
         lowered = transcript.lower()
         if actions.PAYMENT_RE.search(lowered):
             return self._say("clarify", "unknown")
-        if re.search(r"\b(?:режим|часы) работы\b", lowered) and "hours" in self._templates:
+        if re.search(
+            r"\b(?:режим|часы) работы\b|\bвы\b[^.!?]*\bработаете\b", lowered
+        ) and "hours" in self._templates:
             return Reply("template", self._templates["hours"], score=1.0)
         if re.fullmatch(r"(?:цена|стоимость) консультации[?.! ]*", lowered):
             if "price_consultation" in self._templates:
@@ -635,6 +665,7 @@ class Assistant:
                 if error.response.status_code == 409 and pending.kind in ("book", "reschedule"):
                     if session.pending is pending:
                         session.pending = None
+                        session.searching = True
                         await self._offer_after_conflict(session_id, pending, request)
                     else:
                         await self._push_background(session_id, "Предложенное время уже занято.")
@@ -716,6 +747,7 @@ class Assistant:
                 return False
             session.pending = pending
             session.draft = draft
+            session.searching = False
         message_id = uuid.uuid4().hex
         session.messages.append(
             {

@@ -16,7 +16,7 @@ def detect(text: str) -> str | None:
         return "cancel"
     if re.search(r"перенес|перенос", lowered):
         return "reschedule"
-    if re.search(r"запиш|записа|запись|бронир", lowered):
+    if re.search(r"запиш|записа|записыва|запись|бронир", lowered):
         return "book"
     return None
 
@@ -38,7 +38,8 @@ PAYMENT_RE = re.compile(
 )
 INFO_RE = re.compile(
     r"\b(?:цен[аыуе]|стоимост\w*|адрес|"
-    r"режим работы|часы работы|не больно|больно ли|сколько|поч[её]м|почему|зачем)\b"
+    r"режим работы|часы работы|работаете|работает|принимаете|принимает|"
+    r"не больно|больно ли|сколько|поч[её]м|почему|зачем)\b"
     r"|\b(?:лечить|сверлить|удалять|ставить|лечени\w*|удалени\w*|укол\w*)\b"
     r"[^.!?]*\bбольно\b"
     r"|\bбольно\b[^.!?]*"
@@ -48,29 +49,34 @@ QUESTION_RE = re.compile(
     r"\b(?:как(?:ой|ая|ое|ие|ова)?|где|когда|можно ли|ли|"
     r"расскажите|объясните|подскажите)\b"
 )
-LEADING_REQUEST_RE = re.compile(
-    r"^(?:пожалуйста[, ]+)?(?:хочу\b|нужно\b|надо\b|запишите\b|"
-    r"перенесите\b|отмените\b|записаться\b|отменить\b|перенести\b)"
+# Только явная просьба запускает поиск. Наличие слова «запись» или
+# имени врача само по себе не означает намерение изменить расписание.
+REQUEST_RE = re.compile(
+    r"^(?:(?:да|нет|ну|лучше|тогда|пожалуйста|я|мне|меня|подскажите|скажите)[, ]+)*"
+    r"(?:(?:хочу|хотел бы|хотела бы|нужно|надо|можно(?: ли)?|могу(?: ли)?|"
+    r"можете(?: ли)?|могли бы|не могли бы|хотелось бы|давайте)"
+    r"(?:\s+(?:мне|меня|я|вы))?[, ]+)?"
+    r"(?:(?P<book>запиш(?:ите|ете|ешь|и)|запис(?:ать(?:ся)?|ывайте|ываться)|бронировать)"
+    r"|(?P<reschedule>перенес(?:ите|ти)|переносите)"
+    r"|(?P<cancel>отмен(?:ить|ите|яйте)))\b"
 )
-POLITE_REQUEST_RE = re.compile(
-    r"^(?:(?:подскажите|скажите|пожалуйста)[, ]+)?"
-    r"(?:можно|могу|можете)(?:\s+ли)?(?:\s+(?:мне|меня|я|вы|мою запись))?"
-    r"\s+(?:записаться|записать|перенести|отменить)\b"
-)
+
+
+def request_kind(text: str) -> str | None:
+    lowered = text.lower().replace("ё", "е").strip()
+    match = REQUEST_RE.search(lowered)
+    return match.lastgroup if match else None
 
 
 def is_question(text: str) -> bool:
     lowered = text.lower().replace("ё", "е").strip()
     if PAYMENT_RE.search(lowered) or INFO_RE.search(lowered):
         return True
-    # «Можно ли записаться?» — вежливая просьба, а не вопрос о клинике.
-    if POLITE_REQUEST_RE.search(lowered):
+    # Вежливый вопрос-просьба «можно ли записаться?» — это новый запрос.
+    if request_kind(lowered) is not None:
         return False
     if QUESTION_RE.search(lowered):
         return True
-    # В форме «Отменить запись?» пациент всё же просит предложить действие.
-    if LEADING_REQUEST_RE.search(lowered):
-        return False
     return "?" in lowered and not re.search(r"^\s*(?:на|в|к|у)\s", lowered)
 
 
@@ -93,11 +99,13 @@ def words(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))
 
 
-BOOK_COMMANDS = frozenset(("запишите", "записывайте", "оформляйте"))
+BOOK_COMMANDS = frozenset((
+    "запишите", "записывайте", "оформляйте", "записаться", "записать",
+))
 COMMANDS = (
     BOOK_COMMANDS,
-    frozenset(("перенесите", "переносите")),
-    frozenset(("отмените", "отменяйте")),
+    frozenset(("перенесите", "переносите", "перенести")),
+    frozenset(("отмените", "отменяйте", "отменить")),
 )
 
 
@@ -127,6 +135,19 @@ def confirmation(text: str) -> str | None:
 
 
 def _is_refusal(tokens: list[str]) -> bool:
+    # Отрицание действия может стоять до или после него. Дополнительные
+    # врач, дата и причина не превращают отказ в новую просьбу.
+    text = " ".join(tokens)
+    if detect(text) is not None and (
+        re.search(
+            r"\bне\s+(?:надо|нужно|хочу|буду|стоит|следует|"
+            r"запиш\w*|запис\w*|перенес\w*|перенос\w*|отмен\w*)\b",
+            text,
+        )
+        or re.search(r"\b(?:отмен\w*|перенес\w*|перенос\w*|запис\w*)\b.*"
+            r"\bне (?:надо|нужно|стоит|следует|хочу|буду)\b", text)
+    ):
+        return True
     start = 0
     while start < len(tokens) and tokens[start] in BEFORE_REFUSAL:
         start += 1

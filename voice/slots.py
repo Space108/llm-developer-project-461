@@ -11,20 +11,31 @@ from voice.normalize import MONTHS_GEN
 MONTHS = {name: index + 1 for index, name in enumerate(MONTHS_GEN)}
 MONTHS_PATTERN = "|".join(MONTHS_GEN)
 
-# Основы слов дней недели: «сред» найдёт и «среду», и «среда».
-WEEKDAYS = (
-    (0, "понедельн"),
-    (1, "вторн"),
-    (2, "сред"),
-    (3, "четверг"),
-    (4, "пятниц"),
-    (5, "суббот"),
-    (6, "воскресень"),
-)
+# Точные формы: «средства» не должны превращаться в среду.
+WEEKDAYS = {
+    form: day
+    for day, forms in enumerate((
+        "понедельник понедельника понедельнику понедельником понедельнике понедельникам",
+        "вторник вторника вторнику вторником вторнике вторникам",
+        "среда среду среды среде средой средам",
+        "четверг четверга четвергу четвергом четверге четвергам",
+        "пятница пятницу пятницы пятнице пятницей пятницам",
+        "суббота субботу субботы субботе субботой субботам",
+        "воскресенье воскресенья воскресенью воскресеньем воскресеньям",
+    ))
+    for form in forms.split()
+}
 
+ORDINAL_SUFFIX = r"(?:-?(?:го|е|й|х|ое))?"
+DATE_ATOM = (
+    rf"(?:\d{{1,2}}{ORDINAL_SUFFIX}\s+(?:{MONTHS_PATTERN})"
+    r"(?:\s+\d{4}(?:\s+года)?)?"
+    rf"|\d{{1,2}}\.\d{{1,2}}(?:\.\d{{4}})?"
+    rf"|(?:{'|'.join(WEEKDAYS)})"
+    r"|сегодня|завтра|послезавтра)"
+)
 MOVED_FROM_RE = re.compile(
-    rf"\bсо?\s+(?:\d{{1,2}}\s+(?:{MONTHS_PATTERN})|(?:{'|'.join(stem for _, stem in WEEKDAYS)})\w*)"
-    r"(?:\s+\S+){0,3}?\s+на\s+"
+    rf"\bсо?\s+{DATE_ATOM}\b(?:\s+[^ ]+){{0,6}}?\s+на\s+"
 )
 
 
@@ -66,6 +77,47 @@ def _word_forms(word: str) -> set[str]:
     return forms
 
 
+SLOT_WORDS = frozenset(
+    "да ну вот но лучше пожалуйста тогда давайте запишите записывайте перенесите "
+    "на в к у с со по доктор доктору врач врача врачу "
+    "час часа часов утром утра днем дня вечером вечера ночью ночи года году "
+    "день дату число числа время другое другой другую можно ли мне меня "
+    "го е й х ое сегодня завтра послезавтра".split()
+)
+
+
+def is_slot_reply(text: str, doctors: list[dict]) -> bool:
+    """Уточнение состоит из полей записи, а не произвольного предложения.
+
+    Дата внутри вопроса о работе врача не даёт права запускать новый поиск.
+    """
+    allowed = SLOT_WORDS | set(MONTHS)
+    for doctor in doctors:
+        for word in (doctor.get("name", "") + " " + doctor.get("surname", "") + " "
+                     + doctor.get("specialty", "")).split():
+            allowed |= _word_forms(word)
+    tokens = re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))
+    return bool(tokens) and all(
+        token in allowed
+        or re.fullmatch(r"\d+(?:го|е|й|х|ое)?", token)
+        or token in WEEKDAYS
+        for token in tokens
+    )
+
+
+def is_complaint(text: str, slots: Slots) -> bool:
+    """Жалоба в ответ на вопрос о причине записи, а не упоминание процедуры."""
+    if slots.specialty_by_complaint is None:
+        return False
+    lowered = text.lower().replace("ё", "е").strip()
+    return bool(re.match(
+        r"^(?:у меня|меня|мне)\b|^(?:болит|болят|ноет|опух\w*|флюс)\b"
+        r"|^(?:зуб\w*|десн\w*|щека)\s+(?:болит|болят|ноет|опух\w*)\b"
+        r"|^(?:чистка зубов|удаление зуба|брекеты|кариес|пломба)[.! ]*$",
+        lowered,
+    ))
+
+
 def _find_doctor(tokens: list[str], doctors: list[dict]) -> str | None:
     # Сначала фамилии, потом специальности: «к хирургу Иванову» называет обоих.
     for doctor in doctors:
@@ -97,7 +149,7 @@ def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
         return _make_day(year, month, day_number, today)
 
     named = re.search(
-        rf"\b(\d{{1,2}})(?:-?(?:го|е|й|х|ое))?\s+({MONTHS_PATTERN})\b"
+        rf"\b(\d{{1,2}}){ORDINAL_SUFFIX}\s+({MONTHS_PATTERN})\b"
         r"(?:\s+(\d{4})(?:\s+года)?)?",
         lowered,
     )
@@ -116,10 +168,9 @@ def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
         return today
 
     for token in tokens:
-        for weekday, stem in WEEKDAYS:
-            if token.startswith(stem):
-                delta = (weekday - today.weekday()) % 7
-                return today + timedelta(days=delta)
+        if token in WEEKDAYS:
+            delta = (WEEKDAYS[token] - today.weekday()) % 7
+            return today + timedelta(days=delta)
     return None
 
 

@@ -144,3 +144,19 @@ def test_invalid_spoken_hour_is_not_treated_as_missing():
         assert slots.bad_time
     assert not parse("На 7 декабря", DOCTORS, TODAY).bad_time
     assert parse("На 7 декабря в 4 часа", DOCTORS, TODAY).at == time(16, 0)
+
+
+def test_reschedule_ordinal_and_numeric_dates_take_destination():
+    for text in (
+        "Перенесите с 7-го декабря на 10-е декабря",
+        "Перенесите с 07.12.2026 на 10.12.2026",
+        "Перенесите с 7-го декабря в 11:00 на 10-е декабря в 12:30",
+    ):
+        result = parse(text, DOCTORS, TODAY)
+        assert result.day == date(2026, 12, 10)
+    assert result.at == time(12, 30)
+    assert parse("Перенесите с 7 декабря на 30 февраля", DOCTORS, TODAY).bad_date
+
+
+def test_weekday_is_not_a_prefix_of_unrelated_words():
+    assert parse("Средства оплаты", DOCTORS, TODAY).day is None

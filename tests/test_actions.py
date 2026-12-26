@@ -99,3 +99,40 @@ def test_appointment_requests_are_not_information_questions(text):
     from voice.actions import is_question
 
     assert not is_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "А вы в субботу работаете",
+    "А Кузнецов в субботу принимает",
+    "Запись у Кузнецова в субботу работает",
+])
+def test_questions_with_schedule_words_are_not_requests(text):
+    from voice.actions import is_question
+
+    assert is_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Отменить запись не надо",
+    "Я не хочу отменять запись к Смирновой",
+    "Не записывайте меня на 8 декабря",
+    "Не надо переносить запись на завтра",
+    "Переносить запись не нужно",
+])
+def test_refusal_of_specific_action(text):
+    assert confirmation(text) == "no"
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("Да, записывайте", "book"),
+    ("Можете ли меня записать?", "book"),
+    ("Нет, лучше запишите к Иванову", "book"),
+    ("Хочу перенести запись", "reschedule"),
+    ("А запись в субботу у Кузнецова", None),
+    ("Я хочу узнать о записи", None),
+    ("В субботу работаете", None),
+])
+def test_request_kind_requires_explicit_intent(text, kind):
+    from voice.actions import request_kind
+
+    assert request_kind(text) == kind

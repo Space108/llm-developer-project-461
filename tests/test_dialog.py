@@ -701,3 +701,155 @@ def test_short_price_question_gets_known_template(clinic, monkeypatch):
         assert not booked(clinic)
 
     run(scenario)
+
+
+@pytest.mark.parametrize("phrase", [
+    "А вы в субботу работаете",
+    "А Кузнецов в субботу принимает",
+    "Кузнецов в субботу свободен",
+    "В субботу у вас много клиентов",
+    "Да, но в субботу у вас много клиентов",
+])
+@pytest.mark.parametrize("has_offer", [True, False])
+def test_schedule_words_in_other_topic_never_search(clinic, phrase, has_offer):
+    async def scenario(talk):
+        await talk.say(OFFER if has_offer else "Запишите меня к Кузнецову")
+        before_background = list(talk.background())
+        await talk.say(phrase)
+        assert talk.bot._session("p1").pending is None
+        assert talk.background() == before_background
+        await talk.say("Да")
+        assert not booked(clinic)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("phrase", [
+    "Отменить запись не надо",
+    "Я не хочу отменять запись к Смирновой",
+    "Переносить запись не нужно",
+])
+def test_negated_request_never_creates_proposal(clinic, phrase):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да")
+        before = booked(clinic)
+        await talk.say(phrase)
+        assert talk.bot._session("p1").pending is None
+        await talk.say("Да")
+        assert before == booked(clinic)
+
+    run(scenario)
+
+
+def test_refusal_while_cancel_search_pending_disarms_background(clinic, monkeypatch):
+    old_list = clinic.list_appointments
+
+    async def slow_list(patient):
+        await asyncio.sleep(.05)
+        return await old_list(patient)
+
+    monkeypatch.setattr(clinic, "list_appointments", slow_list)
+
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да")
+        await talk.say("Отменить запись?", wait=False)
+        await talk.say("Нет")
+        assert talk.bot._session("p1").pending is None
+        assert not talk.bot._session("p1").searching
+        await talk.say("Да")
+        assert len(booked(clinic)) == 1
+
+    run(scenario)
+
+
+def test_yes_book_verb_without_offer_starts_draft(clinic):
+    async def scenario(talk):
+        log = await talk.say("Да, записывайте")
+        assert "Что вас беспокоит" in log["text"]
+        assert not booked(clinic)
+
+    run(scenario)
+
+
+def test_reschedule_asks_confirmation_for_destination_date(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        await talk.say("Да")
+        await talk.say("Перенесите с 8-го декабря на 10-е декабря")
+        assert "10 декабря" in talk.background()[-1]
+        assert booked(clinic) == [("smirnova", "2026-12-08T11:00")]
+        await talk.say("Да")
+        assert booked(clinic)[0][1].startswith("2026-12-10")
+
+    run(scenario)
+
+
+def test_two_patients_compete_for_slot_through_http_endpoints(monkeypatch):
+    from stand import server
+    from voice import clinic as real_clinic
+    from voice.app import app
+
+    monkeypatch.setenv("CLINIC_TODAY", "2026-12-01")
+    monkeypatch.setattr(server, "DELAY", 0.02)
+    monkeypatch.setattr(server, "appointments", {})
+    monkeypatch.setattr(server, "by_key", {})
+    monkeypatch.setattr(module, "make_recognizer", FakeRecognizer)
+    monkeypatch.setattr(module, "Catalog", FakeCatalog)
+    monkeypatch.setattr(module, "synthesize", lambda text: b"wav")
+    monkeypatch.setattr(module.llm, "answer", lambda question, facts: ("Ответ LLM.", 3))
+
+    def stand_client():
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://clinic",
+        )
+
+    monkeypatch.setattr(real_clinic, "_client", stand_client)
+
+    async def scenario():
+        bot = module.Assistant()
+        await bot.start()
+        monkeypatch.setattr(app.state, "assistant", bot, raising=False)
+
+        async def settle():
+            while bot._background_tasks:
+                await asyncio.gather(*bot._background_tasks)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://voice",
+        ) as api:
+            async def say(patient, text):
+                result = await api.post(
+                    "/turns", data={"session_id": patient},
+                    files={"audio": ("voice.wav", text.encode(), "audio/wav")},
+                )
+                assert result.status_code == 200
+                return result.json()
+
+            start = (await real_clinic.get_free_slots("smirnova", date(2026, 12, 8)))[0]
+            text = f"Запишите меня к Смирновой на 8 декабря в {start:%H:%M}"
+            await asyncio.gather(say("p1", text), say("p2", text))
+            await settle()
+            assert bot.sessions["p1"].pending.start == bot.sessions["p2"].pending.start == start
+            await asyncio.gather(say("p1", "Да"), say("p2", "Да"), say("p2", "Да"))
+            await settle()
+            records = await real_clinic.list_appointments("p1")
+            records += await real_clinic.list_appointments("p2")
+            assert len(records) == 1
+            winner = records[0]["patient"]
+            loser = "p2" if winner == "p1" else "p1"
+            alternative = bot.sessions[loser].pending
+            assert alternative is not None
+            assert alternative.start != start and not alternative.confirmed
+            await say(loser, "Да")
+            await settle()
+            assert len(await real_clinic.list_appointments(loser)) == 1
+            await say(loser, "Отменить запись?")
+            await settle()
+            await say(loser, "Да")
+            await settle()
+            assert not await real_clinic.list_appointments(loser)
+            assert len(await real_clinic.list_appointments(winner)) == 1
+
+    asyncio.run(scenario())

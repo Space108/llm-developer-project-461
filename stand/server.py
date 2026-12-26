@@ -34,7 +34,9 @@ HOURS = {0: (9, 20), 1: (9, 20), 2: (9, 20), 3: (9, 20), 4: (9, 20), 5: (10, 16)
 
 app = FastAPI(title="Мок клиники «Улыбка»")
 appointments: dict[str, dict] = {}
-by_key: dict[str, str] = {}
+# Храним снимок результата POST независимо от дальнейшей жизни записи.
+# Повтор старого ключа не создаёт запись заново и не зависит от PATCH/DELETE.
+by_key: dict[str, dict] = {}
 
 
 def today() -> date:
@@ -43,7 +45,7 @@ def today() -> date:
 
 
 def day_slots(doctor_id: str, day: date) -> list[datetime]:
-    if day.weekday() not in HOURS:
+    if day < today() or day.weekday() not in HOURS:
         return []
     start, end = HOURS[day.weekday()]
     result = []
@@ -61,12 +63,22 @@ def busy_by_schedule(doctor_id: str, slot: datetime) -> bool:
 
 
 def is_free(doctor_id: str, slot: datetime) -> bool:
-    if busy_by_schedule(doctor_id, slot):
+    if slot not in day_slots(doctor_id, slot.date()) or busy_by_schedule(doctor_id, slot):
         return False
     return not any(
         a["doctor_id"] == doctor_id and a["start"] == slot.isoformat(timespec="minutes")
         for a in appointments.values()
     )
+
+
+def parse_start(value: str) -> datetime:
+    try:
+        slot = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(422, "Некорректная дата или время") from exc
+    if slot.tzinfo is not None or slot.second or slot.microsecond:
+        raise HTTPException(422, "Ожидается местное время с точностью до минуты")
+    return slot
 
 
 class AppointmentIn(BaseModel):
@@ -104,7 +116,10 @@ async def slots(doctor_id: str, date: str) -> dict:
     await asyncio.sleep(DELAY)
     if doctor_id not in DOCTOR_IDS:
         raise HTTPException(404, "Нет такого врача")
-    day = datetime.fromisoformat(date).date()
+    try:
+        day = datetime.fromisoformat(date).date()
+    except ValueError as exc:
+        raise HTTPException(422, "Некорректная дата") from exc
     free = [s.isoformat(timespec="minutes") for s in day_slots(doctor_id, day)
             if is_free(doctor_id, s)]
     return {"doctor_id": doctor_id, "date": day.isoformat(), "free": free}
@@ -113,17 +128,24 @@ async def slots(doctor_id: str, date: str) -> dict:
 @app.post("/appointments", status_code=201)
 async def create(body: AppointmentIn) -> dict:
     await asyncio.sleep(DELAY)
-    if body.idempotency_key in by_key:
-        return appointments[by_key[body.idempotency_key]]
-    slot = datetime.fromisoformat(body.start)
+    slot = parse_start(body.start)
+    payload = {
+        "patient": body.patient,
+        "doctor_id": body.doctor_id,
+        "start": slot.isoformat(timespec="minutes"),
+    }
+    receipt = by_key.get(body.idempotency_key)
+    if receipt is not None:
+        if any(receipt[field] != value for field, value in payload.items()):
+            raise HTTPException(409, "Ключ идемпотентности уже использован для другой записи")
+        return receipt
     if body.doctor_id not in DOCTOR_IDS:
         raise HTTPException(404, "Нет такого врача")
-    if slot not in day_slots(body.doctor_id, slot.date()) or not is_free(body.doctor_id, slot):
+    if not is_free(body.doctor_id, slot):
         raise HTTPException(409, "Время занято")
-    record = {"id": uuid.uuid4().hex[:8], "patient": body.patient, "doctor_id": body.doctor_id,
-              "start": slot.isoformat(timespec="minutes")}
+    record = {"id": uuid.uuid4().hex[:8], **payload}
     appointments[record["id"]] = record
-    by_key[body.idempotency_key] = record["id"]
+    by_key[body.idempotency_key] = record.copy()
     return record
 
 
@@ -138,7 +160,9 @@ async def reschedule(appointment_id: str, body: Reschedule) -> dict:
     record = appointments.get(appointment_id)
     if record is None:
         raise HTTPException(404, "Нет такой записи")
-    slot = datetime.fromisoformat(body.start)
+    slot = parse_start(body.start)
+    if slot not in day_slots(record["doctor_id"], slot.date()):
+        raise HTTPException(409, "Время недоступно")
     if slot.isoformat(timespec="minutes") == record["start"]:
         return record
     if not is_free(record["doctor_id"], slot):
