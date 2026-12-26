@@ -4,6 +4,7 @@ import asyncio
 import time
 from datetime import date, datetime
 
+import httpx
 import pytest
 
 from voice import assistant as module
@@ -14,6 +15,8 @@ DOCTORS = [
      "specialty": "терапевт"},
     {"id": "ivanov", "name": "Пётр Олегович Иванов", "surname": "Иванов",
      "specialty": "хирург"},
+    {"id": "kuznetsov", "name": "Дмитрий Андреевич Кузнецов", "surname": "Кузнецов",
+     "specialty": "ортодонт"},
 ]
 HOURS = Item(id="hours", answer="Работаем с 9:00 до 20:00.", examples=("Режим работы?",))
 PRICE_OTHER = Item(id="price_other", answer=None, examples=("Сколько стоит пломба?",))
@@ -240,7 +243,7 @@ def test_yes_with_addition_does_not_book(clinic, text):
     run(scenario)
 
 
-@pytest.mark.parametrize("text", ["Давайте.", "Ага.", "Хорошо.", "Да, запишите меня."])
+@pytest.mark.parametrize("text", ["Да.", "Подтверждаю.", "Да, запишите меня."])
 def test_colloquial_yes_books(clinic, text):
     async def scenario(talk):
         await talk.say(OFFER)
@@ -293,11 +296,16 @@ def test_yes_with_other_doctor_makes_new_offer(clinic):
     run(scenario)
 
 
-def test_question_after_yes_keeps_offer(clinic):
+def test_question_after_yes_invalidates_offer(clinic):
     async def scenario(talk):
         await talk.say(OFFER)
         log = await talk.say("Да, а какой у вас режим работы?")
         assert log["source"] == "template"
+        await talk.say("Да.")
+        assert booked(clinic) == []
+        await talk.say("Да, запишите меня.")
+        assert "Записать вас?" in talk.background()[-1]
+        assert booked(clinic) == []
         await talk.say("Да.")
         assert len(booked(clinic)) == 1
 
@@ -317,12 +325,195 @@ def test_catalog_search_does_not_block_other_turns(clinic, monkeypatch):
     monkeypatch.setattr(FakeCatalog, "delay", 0.3)
 
     async def scenario(talk):
-        turn = asyncio.create_task(talk.say("Какой у вас режим работы?"))
+        turn = asyncio.create_task(talk.say("Когда вы открываетесь?"))
         worst = 0.0
         while not turn.done():
             started = time.perf_counter()
             await asyncio.sleep(0.01)
             worst = max(worst, time.perf_counter() - started)
         assert worst < 0.2
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["book", "cancel", "reschedule"])
+def test_question_and_polite_reply_do_not_change_schedule(clinic, action):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        if action != "book":
+            await talk.say("Да.")
+            await talk.say(
+                "Отменить запись?" if action == "cancel" else
+                "Перенесите запись на 9 декабря."
+            )
+        before = booked(clinic)
+        await talk.say("Какой у вас адрес?")
+        await talk.say("Хорошо, спасибо.")
+        await talk.say("Да.")
+        assert booked(clinic) == before
+        assert talk.bot._session("p1").pending is None
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("text", ["Хорошо.", "Ага.", "Хорошо, спасибо.", "Давайте."])
+def test_polite_acknowledgement_does_not_book(clinic, text):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        assert (await talk.say(text))["source"] == "clarify"
+        assert booked(clinic) == []
+        await talk.say("Да.")
+        assert len(booked(clinic)) == 1
+
+    run(scenario)
+
+
+def test_question_is_not_complaint_inside_draft(clinic):
+    async def scenario(talk):
+        await talk.say("Запишите меня к Кузнецову.")
+        log = await talk.say("А лечить зубы не больно?")
+        assert log["source"] == "generated"
+        assert talk.bot._session("p1").draft.doctor_id == "kuznetsov"
+        await talk.say("На 7-го декабря в 4 часа.")
+        assert "Кузнецов, 7 декабря в 16:00" in talk.background()[-1]
+
+    run(scenario)
+
+
+def test_short_hours_question_while_offer_open(clinic):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        assert (await talk.say("Режим работы?"))["source"] == "template"
+        assert talk.bot._session("p1").pending is None
+        assert booked(clinic) == []
+
+    run(scenario)
+
+
+def test_yes_book_without_offer_starts_draft(clinic):
+    async def scenario(talk):
+        log = await talk.say("Да, запишите меня.")
+        assert "Что вас беспокоит" in log["text"]
+        assert booked(clinic) == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("text", ["На 30 ноября.", "На 30 февраля."])
+def test_invalid_date_never_creates_offer_even_with_old_date(clinic, text):
+    async def scenario(talk):
+        await talk.say(OFFER)
+        assert (await talk.say("Да, но " + text))["source"] == "clarify"
+        assert talk.bot._session("p1").pending is None
+        await talk.say("Да.")
+        assert not booked(clinic)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["book", "reschedule"])
+def test_slot_conflict_offers_another_slot_requiring_new_consent(clinic, monkeypatch, action):
+    old_create = clinic.create_appointment
+    old_move = clinic.reschedule_appointment
+
+    def conflict():
+        req = httpx.Request("POST", "http://clinic/appointments")
+        return httpx.HTTPStatusError("busy", request=req, response=httpx.Response(409, request=req))
+
+    async def scenario(talk):
+        await talk.say(OFFER)
+        if action == "reschedule":
+            await talk.say("Да.")
+            await talk.say("Перенесите запись на 9 декабря.")
+        pending = talk.bot._session("p1").pending
+        before = booked(clinic)
+
+        async def fail(*args, **kwargs):
+            raise conflict()
+
+        if action == "book":
+            monkeypatch.setattr(clinic, "create_appointment", fail)
+        else:
+            monkeypatch.setattr(clinic, "reschedule_appointment", fail)
+        await talk.say("Да.")
+        replacement = talk.bot._session("p1").pending
+        assert replacement and replacement.start != pending.start
+        assert replacement.idempotency_key != pending.idempotency_key
+        assert not replacement.confirmed
+        assert booked(clinic) == before
+        assert "уже занято" in talk.background()[-1]
+        monkeypatch.setattr(clinic, "create_appointment", old_create)
+        monkeypatch.setattr(clinic, "reschedule_appointment", old_move)
+        await talk.say("Да.")
+        assert booked(clinic) == [
+            (replacement.doctor_id, replacement.start.isoformat(timespec="minutes"))
+        ]
+
+    run(scenario)
+
+
+def test_unknown_payment_does_not_call_model(clinic, monkeypatch):
+    def fail(*args):
+        pytest.fail("Запустилась LLM для неизвестного способа оплаты")
+
+    monkeypatch.setattr(module.llm, "answer", fail)
+
+    async def scenario(talk):
+        log = await talk.say("Можно оплатить картой?")
+        assert "администратор" in log["text"]
+        assert log["llm_calls"] == 0
+        assert "Кузнецов" in talk.bot.facts
+        assert HOURS.answer in talk.bot.facts
+
+    run(scenario)
+
+
+def test_embedding_failure_falls_back_to_llm(clinic, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("embedding unavailable")
+
+    monkeypatch.setattr(FakeCatalog, "match", fail)
+
+    async def scenario(talk):
+        assert (await talk.say("Какие у вас врачи?"))["source"] == "generated"
+
+    run(scenario)
+
+
+def test_model_failures_become_spoken_reply(clinic, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(FakeCatalog, "match", fail)
+    monkeypatch.setattr(module.llm, "answer", fail)
+
+    async def scenario(talk):
+        log = await talk.say("Какие у вас врачи?")
+        assert log["source"] == "clarify"
+        assert "Попробуйте" in log["text"]
+        assert log["llm_calls"] == 1
+        assert talk.bot.get_messages("p1")[-1]["audio_url"]
+
+    run(scenario)
+
+
+def test_yes_received_before_offer_was_displayed_does_not_confirm(clinic, monkeypatch):
+    old_transcribe = FakeRecognizer.transcribe
+
+    def slow_yes(self, wav):
+        if wav == "Да.".encode():
+            time.sleep(0.08)
+        return old_transcribe(self, wav)
+
+    monkeypatch.setattr(FakeRecognizer, "transcribe", slow_yes)
+
+    async def scenario(talk):
+        await talk.say(OFFER, wait=False)
+        log = await talk.say("Да.")
+        assert log["source"] == "clarify"
+        assert booked(clinic) == []
+        assert talk.bot._session("p1").pending is not None
+        await talk.say("Да.")
+        assert len(booked(clinic)) == 1
 
     run(scenario)

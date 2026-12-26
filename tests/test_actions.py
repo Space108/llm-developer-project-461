@@ -25,11 +25,17 @@ def test_detect_none_for_question():
 
 
 @pytest.mark.parametrize("text", [
-    "Давайте.", "Ага.", "Угу.", "Хорошо.", "Конечно.", "Ну да.", "Да, всё верно.",
+    "Ну да.", "Да, всё верно.",
     "Записывайте, пожалуйста.", "Да, отмените.", "Отменяйте.", "Да, меня устраивает.",
 ])
 def test_confirmation_colloquial_yes(text):
     assert confirmation(text) == "yes"
+
+
+@pytest.mark.parametrize("text", ["Давайте.", "Ага.", "Угу.", "Хорошо.", "Конечно.",
+                                  "Хорошо, спасибо."])
+def test_acknowledgement_is_not_explicit_consent(text):
+    assert confirmation(text) == "partial"
 
 
 @pytest.mark.parametrize("text", [

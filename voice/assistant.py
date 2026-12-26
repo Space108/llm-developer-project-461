@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 import uuid
@@ -20,6 +21,8 @@ from voice.slots import Slots
 from voice.slots import parse as parse_slots
 from voice.tts import synthesize
 
+logger = logging.getLogger(__name__)
+
 # Короткие реплики, которые синтезируем один раз при старте.
 PHRASES = {
     "checking": "Сейчас проверю расписание.",
@@ -35,7 +38,10 @@ PHRASES = {
     "ask_complaint": "Что вас беспокоит? Я подберу врача и время.",
     "ask_date": "На какой день и время вас записать?",
     "ask_new_date": "На какой день и время перенести запись?",
-    "ask_bad_date": "Не удалось разобрать дату. Назовите, пожалуйста, другой день.",
+    "ask_bad_date": "Дата неверная или уже прошла. Назовите, пожалуйста, другой день.",
+    "ask_bad_time": "Не удалось разобрать время. Назовите, пожалуйста, часы и минуты.",
+    "unknown": "Точную информацию уточнит администратор клиники.",
+    "question_failed": "Не удалось получить ответ. Попробуйте, пожалуйста, позже.",
 }
 
 OFFER_QUESTIONS = {
@@ -86,10 +92,12 @@ class PendingAction:
     idempotency_key: str = field(default_factory=lambda: uuid.uuid4().hex)
     appointment_id: str | None = None
     confirmed: bool = False
+    include_year: bool = False
 
     @property
     def summary(self) -> str:
-        return f"{self.doctor_name}, {day_phrase(self.start)} в {self.start:%H:%M}"
+        day = self.start.strftime("%d.%m.%Y") if self.include_year else day_phrase(self.start)
+        return f"{self.doctor_name}, {day} в {self.start:%H:%M}"
 
 
 @dataclass
@@ -104,8 +112,8 @@ class BookingDraft:
     def merge(self, slots: Slots) -> None:
         """Новое значение заменяет старое, пустое не стирает известное."""
         self.doctor_id = slots.doctor_id or self.doctor_id
-        self.day = slots.day or self.day
-        self.at = slots.at or self.at
+        self.day = None if slots.bad_date else slots.day or self.day
+        self.at = None if slots.bad_time else slots.at or self.at
         self.pain = slots.pain or self.pain
 
 
@@ -118,6 +126,7 @@ class Session:
     request: int = 0
     # Просьба, пришедшая во время оформления, ждёт его конца и видит свежие записи.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def new_request(self) -> int:
         """Новая просьба снимает прежнее предложение: «да» относится только к ней."""
@@ -184,8 +193,8 @@ class Assistant:
         """При старте берём сведения о клинике из GET /clinic и список врачей."""
         info = await clinic.get_clinic()
         self.facts = (
-            f"Клиника: {info.get('name', '')}. "
-            f"Сегодня: {info.get('today', '')}. "
+            f"Клиника: {info.get('name', '')}.\n"
+            f"Сегодня: {info.get('today', '')}.\n"
             f"Режим работы: {info.get('hours', '')}."
         )
         try:
@@ -193,16 +202,28 @@ class Assistant:
         except ValueError:
             self.today = None
         self.doctors = await clinic.get_doctors()
+        # Не просим модель выдумывать факты, которых нет в моке или каталоге.
+        answers = [item.answer for item in self.catalog.items if item.answer is not None]
+        doctors = [f"{doc['name']}, {doc['specialty']}" for doc in self.doctors]
+        self.facts += "\nВрачи: " + "; ".join(doctors) + ".\n" + "\n".join(answers)
 
     # --- ход
 
     async def turn(self, session_id: str, wav: bytes) -> tuple[dict, dict]:
+        session = self._session(session_id)
+        offered = session.pending
+        async with session.turn_lock:
+            return await self._turn(session_id, wav, offered)
+
+    async def _turn(
+        self, session_id: str, wav: bytes, offered: PendingAction | None
+    ) -> tuple[dict, dict]:
         started = time.perf_counter()
         transcript = await asyncio.to_thread(self.recognizer.transcribe, wav)
         asr_ms = elapsed_ms(started)
 
         chosen_at = time.perf_counter()
-        reply = await self._choose_reply(session_id, transcript)
+        reply = await self._choose_reply(session_id, transcript, offered)
         route_ms = max(0, elapsed_ms(chosen_at) - reply.llm_ms - reply.tts_ms)
 
         turn_id = uuid.uuid4().hex
@@ -244,15 +265,34 @@ class Assistant:
         )
         return body, log
 
-    async def _choose_reply(self, session_id: str, transcript: str) -> Reply:
+    async def _choose_reply(
+        self, session_id: str, transcript: str, offered: PendingAction | None
+    ) -> Reply:
         """Цепочка проверок: каждая либо отвечает, либо пропускает реплику дальше."""
+        session = self._session(session_id)
+        if actions.is_question(transcript):
+            # Вопрос прерывает ожидание согласия, но не стирает собранные поля.
+            # Уже подтверждённое действие выполняется независимо от вопроса.
+            if session.pending is None or not session.pending.confirmed:
+                pending = session.pending
+                if pending is not None and pending.kind != "cancel":
+                    session.draft = BookingDraft(
+                        action=pending.kind,
+                        doctor_id=pending.doctor_id,
+                        day=pending.start.date(),
+                        at=pending.start.time(),
+                    )
+                session.new_request()
+            return await self._question(transcript)
         return (
-            await self._confirmation(session_id, transcript)
+            await self._confirmation(session_id, transcript, offered)
             or await self._action(session_id, transcript)
             or await self._question(transcript)
         )
 
-    async def _confirmation(self, session_id: str, transcript: str) -> Reply | None:
+    async def _confirmation(
+        self, session_id: str, transcript: str, offered: PendingAction | None
+    ) -> Reply | None:
         """Ответ на предложение: «да», «нет» или неразборчивая короткая реплика."""
         session = self._session(session_id)
         pending = session.pending
@@ -263,14 +303,21 @@ class Assistant:
         if answer == "no" and action is not None and "не" not in words:
             # «Нет, лучше запишите к Иванову»: это уже новая просьба, а не только отказ.
             return None
+        if answer in ("yes", "partial", "no") and pending is not None and pending is not offered:
+            # Пока шло распознавание, могло появиться ещё не услышанное предложение.
+            return self._say("clarify", "confirm_clarify")
         if answer in ("yes", "partial") and pending is not None:
             return await self._consent(session_id, pending, transcript, answer)
         if answer == "no" and pending is not None and pending.confirmed:
             return self._say("clarify", "confirm_running")
         if answer == "no" and (pending or session.draft):
             kind = pending.kind if pending else session.draft.action
-            session.pending = session.draft = None
+            session.draft = None
+            session.new_request()
             return self._say("action", f"no_{kind}")
+        if answer == "yes" and pending is None and action is not None:
+            # «Да, запишите меня» без предложения — начало новой записи.
+            return None
         if answer in ("yes", "no"):
             if words[0] in DIRECT_ANSWERS:
                 return self._say("clarify", "confirm_nothing")
@@ -309,6 +356,15 @@ class Assistant:
         other_time = OTHER_TIME_RE.search(lowered) is not None
         named = slots.doctor_id or slots.day or slots.at
         negated = "не" in actions.words(transcript)
+        if pending.kind != "cancel" and (slots.bad_date or slots.bad_time):
+            session = self._session(session_id)
+            session.draft = BookingDraft(
+                action=pending.kind, doctor_id=pending.doctor_id,
+                day=None if slots.bad_date else pending.start.date(),
+                at=None if slots.bad_time else pending.start.time(),
+            )
+            session.new_request()
+            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
         if pending.kind == "cancel" or negated or not (named or other_day or other_time):
             return self._say("clarify", "confirm_clarify")
 
@@ -344,8 +400,13 @@ class Assistant:
 
         slots = parse_slots(transcript, self.doctors, self.today, use_complaints=kind == "book")
         if action is None and slots == Slots():
+            # Вежливое завершение разговора не начинает новый поиск.
+            if actions.confirmation(transcript) == "partial" or "спасибо" in actions.words(
+                transcript
+            ):
+                return await self._question(transcript)
             # Реплика ничего не добавила к черновику: возможно, это типовой вопрос.
-            match = await asyncio.to_thread(self.catalog.match, transcript)
+            match = await self._match(transcript)
             if match.item is not None:
                 return self._template(match)
 
@@ -363,6 +424,8 @@ class Assistant:
     ) -> Reply:
         """Спросить недостающее или запустить поиск времени."""
         specialty = slots.specialty_by_complaint
+        if slots.bad_date or slots.bad_time:
+            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
         if draft.doctor_id is None:
             draft.doctor_asks += 1
             if draft.doctor_asks == 1:
@@ -389,19 +452,44 @@ class Assistant:
         self, session_id: str, draft: BookingDraft, slots: Slots, request: int
     ) -> Reply:
         """Спросить новый день или запустить поиск записи и времени."""
+        if slots.bad_date or slots.bad_time:
+            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
         if draft.day is None:
-            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_new_date")
+            return self._say("clarify", "ask_new_date")
         self._session(session_id).draft = None
         self._spawn(self._prepare_reschedule(session_id, draft.day, draft.at, request))
         return self._say("action", "checking")
 
+    async def _match(self, transcript: str) -> Match:
+        try:
+            return await asyncio.to_thread(self.catalog.match, transcript)
+        except Exception:
+            logger.exception("Не удалось подобрать заготовку")
+            return Match(None, 0.0)
+
     async def _question(self, transcript: str) -> Reply:
         """Типовой вопрос отвечает заготовка, остальные - LLM."""
-        match = await asyncio.to_thread(self.catalog.match, transcript)
+        # В каталоге и моке нет способов оплаты. Это не вопрос ни о цене,
+        # ни о режиме работы: не доверяем догадке модели или близкому совпадению.
+        lowered = transcript.lower()
+        if re.search(r"\b(?:оплат\w*|картой|картою|наличными|безнал\w*)\b", lowered):
+            return self._say("clarify", "unknown")
+        if re.search(r"\bрежим работы\b", lowered) and "hours" in self._templates:
+            return Reply("template", self._templates["hours"], score=1.0)
+        match = await self._match(transcript)
         if match.item is not None:
             return self._template(match)
         started = time.perf_counter()
-        text, tokens = await asyncio.to_thread(llm.answer, transcript, self.facts)
+        try:
+            text, tokens = await asyncio.to_thread(llm.answer, transcript, self.facts)
+            if not text.strip():
+                raise ValueError("Пустой ответ LLM")
+        except Exception:
+            logger.exception("Не удалось получить ответ LLM")
+            reply = self._say("clarify", "question_failed")
+            reply.llm_calls, reply.llm_ms = 1, elapsed_ms(started)
+            reply.score = match.score
+            return reply
         llm_ms = elapsed_ms(started)
         reply = await self._say_live("generated", text)
         reply.score = match.score
@@ -498,14 +586,55 @@ class Assistant:
         """Выполнить подтверждённое действие: запись, перенос или отмену."""
         session = self._session(session_id)
         async with session.lock:
+            request = session.request
             try:
                 text = await self._apply(session_id, pending)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code == 409 and pending.kind in ("book", "reschedule"):
+                    if session.pending is pending:
+                        session.pending = None
+                        await self._offer_after_conflict(session_id, pending, request)
+                    else:
+                        await self._push_background(session_id, "Предложенное время уже занято.")
+                    return
+                text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
             except Exception:  # сообщаем пациенту о сбое, не молчим
                 text = "Не удалось выполнить действие. Попробуйте, пожалуйста, ещё раз."
             finally:
                 if session.pending is pending:
                     session.pending = None
             await self._push_background(session_id, text)
+
+    async def _offer_after_conflict(
+        self, session_id: str, previous: PendingAction, request: int
+    ) -> None:
+        """Занятый слот не подтверждаем повторно: предлагаем другой с новым ключом."""
+        alternative = draft = None
+        try:
+            day = previous.start.date()
+            free = await clinic.get_free_slots(previous.doctor_id, day)
+            free = [slot for slot in free if slot != previous.start]
+            if free:
+                alternative = self._offer(
+                    previous.kind, previous.doctor_id, nearest(free, previous.start.time()),
+                    previous.appointment_id,
+                )
+                text = (
+                    f"Предложенное время уже занято. {alternative.summary}. "
+                    f"{OFFER_QUESTIONS[previous.kind]}"
+                )
+            else:
+                draft = BookingDraft(
+                    action=previous.kind, doctor_id=previous.doctor_id, at=previous.start.time()
+                )
+                text = "Предложенное время уже занято. " + no_free_time(day_phrase(day))
+        except Exception:
+            text = SCHEDULE_FAILED
+        published = await self._push_background(
+            session_id, text, request=request, pending=alternative, draft=draft
+        )
+        if not published:
+            await self._push_background(session_id, "Предложенное время уже занято.")
 
     async def _apply(self, session_id: str, pending: PendingAction) -> str:
         """Меняет расписание в клинике и возвращает фразу о результате."""
@@ -536,13 +665,13 @@ class Assistant:
         request: int | None = None,
         pending: PendingAction | None = None,
         draft: BookingDraft | None = None,
-    ) -> None:
+    ) -> bool:
         """Фоновое сообщение; предложение начинает ждать «да» вместе с ним."""
         speech = await asyncio.to_thread(make_speech, text)
         session = self._session(session_id)
         if request is not None:
             if request != session.request:
-                return
+                return False
             session.pending = pending
             session.draft = draft
         message_id = uuid.uuid4().hex
@@ -556,6 +685,7 @@ class Assistant:
                 "at": time.time(),
             }
         )
+        return True
 
     # --- вспомогательное
 
@@ -582,6 +712,7 @@ class Assistant:
             doctor_name=names.get(doctor_id, doctor_id),
             start=start,
             appointment_id=appointment_id,
+            include_year=self.today is not None and start.year != self.today.year,
         )
 
     def _doctors_list_phrase(self) -> str:

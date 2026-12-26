@@ -25,6 +25,34 @@ AGREE = frozenset(
     "да ага угу давай давайте хорошо конечно верно правильно подтверждаю согласен согласна "
     "подходит устраивает записывайте оформляйте переносите отменяйте".split()
 )
+# Само по себе «хорошо» (как и «угу») не разрешает менять расписание.
+EXPLICIT_AGREE = frozenset(
+    "да подтверждаю согласен согласна записывайте оформляйте переносите отменяйте "
+    "запишите перенесите отмените".split()
+)
+
+# Вопросы о клинике и лечении не должны превращаться в просьбу о записи,
+# даже если в них есть название врача, дата или слово «больно».
+QUESTION_RE = re.compile(
+    r"\b(?:как(?:ой|ая|ое|ие|ова)?|где|когда|сколько|поч[её]м|почему|зачем|"
+    r"можно ли|можно оплатить|ли|режим работы|адрес|не больно|больно ли)\b"
+)
+LEADING_REQUEST_RE = re.compile(
+    r"^(?:пожалуйста[, ]+)?(?:хочу\b|нужно\b|надо\b|запишите\b|"
+    r"перенесите\b|отмените\b|записаться\b|отменить\b|перенести\b)"
+)
+
+
+def is_question(text: str) -> bool:
+    lowered = text.lower().replace("ё", "е").strip()
+    if QUESTION_RE.search(lowered):
+        return True
+    # В форме «Отменить запись?» пациент всё же просит предложить действие.
+    if LEADING_REQUEST_RE.search(lowered):
+        return False
+    return "?" in lowered and not re.search(r"^\s*(?:на|в|к|у)\s", lowered)
+
+
 # Слова, которые не меняют смысл согласия или отказа.
 FILLER = frozenset(
     "ну вот так все это точно именно пожалуйста спасибо большое меня мне мою запись "
@@ -56,7 +84,11 @@ def confirmation(text: str) -> str | None:
     meaning = [token for token in tokens if token not in FILLER]
     if not meaning or meaning[0] not in AGREE:
         return None
-    return "yes" if AGREE.issuperset(meaning) else "partial"
+    if not AGREE.issuperset(meaning):
+        return "partial"
+    if EXPLICIT_AGREE.intersection(tokens):
+        return "yes"
+    return "partial"
 
 
 def _is_refusal(tokens: list[str]) -> bool:
