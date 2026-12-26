@@ -11,20 +11,32 @@ from voice.normalize import MONTHS_GEN
 MONTHS = {name: index + 1 for index, name in enumerate(MONTHS_GEN)}
 MONTHS_PATTERN = "|".join(MONTHS_GEN)
 
-# Основы слов дней недели: «сред» найдёт и «среду», и «среда».
-WEEKDAYS = (
-    (0, "понедельн"),
-    (1, "вторн"),
-    (2, "сред"),
-    (3, "четверг"),
-    (4, "пятниц"),
-    (5, "суббот"),
-    (6, "воскресень"),
-)
+# Точные формы: «средства» не должны превращаться в среду.
+WEEKDAYS = {
+    form: day
+    for day, forms in enumerate((
+        "понедельник понедельника понедельнику понедельником понедельнике понедельникам",
+        "вторник вторника вторнику вторником вторнике вторникам",
+        "среда среду среды среде средой средам",
+        "четверг четверга четвергу четвергом четверге четвергам",
+        "пятница пятницу пятницы пятнице пятницей пятницам",
+        "суббота субботу субботы субботе субботой субботам",
+        "воскресенье воскресенья воскресенью воскресеньем воскресеньям",
+    ))
+    for form in forms.split()
+}
 
+ORDINAL_SUFFIX = r"(?:-?(?:го|е|й|х|ое))?"
+DATE_ATOM = (
+    rf"(?:\d{{1,2}}{ORDINAL_SUFFIX}\s+(?:{MONTHS_PATTERN})"
+    r"(?:\s+\d{4}(?:\s+года)?)?"
+    r"|\d{1,2}\.\d{1,2}(?:\.(?:\d{4}|\d{2}))?"
+    rf"|(?:{'|'.join(WEEKDAYS)})"
+    r"|сегодня|завтра|послезавтра)"
+)
+DOT_DATE_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?\b")
 MOVED_FROM_RE = re.compile(
-    rf"\bсо?\s+(?:\d{{1,2}}\s+(?:{MONTHS_PATTERN})|(?:{'|'.join(stem for _, stem in WEEKDAYS)})\w*)"
-    r"(?:\s+\S+){0,3}?\s+на\s+"
+    rf"\bсо?\s+{DATE_ATOM}\b(?:\s+[^ ]+){{0,6}}?\s+на\s+"
 )
 
 
@@ -36,6 +48,7 @@ class Slots:
     specialty_by_complaint: str | None = None
     pain: bool = False
     bad_date: bool = False
+    bad_time: bool = False
 
 
 # Узкие специальности проверяем раньше терапевта, иначе «болит зуб мудрости»
@@ -65,6 +78,47 @@ def _word_forms(word: str) -> set[str]:
     return forms
 
 
+SLOT_WORDS = frozenset(
+    "да ну вот но лучше пожалуйста тогда давайте запишите записывайте перенесите "
+    "на в к у с со по доктор доктору врач врача врачу "
+    "час часа часов утром утра днем дня вечером вечера ночью ночи года году "
+    "день дату число числа время другое другой другую можно ли мне меня "
+    "го е й х ое сегодня завтра послезавтра".split()
+)
+
+
+def is_slot_reply(text: str, doctors: list[dict]) -> bool:
+    """Уточнение состоит из полей записи, а не произвольного предложения.
+
+    Дата внутри вопроса о работе врача не даёт права запускать новый поиск.
+    """
+    allowed = SLOT_WORDS | set(MONTHS)
+    for doctor in doctors:
+        for word in (doctor.get("name", "") + " " + doctor.get("surname", "") + " "
+                     + doctor.get("specialty", "")).split():
+            allowed |= _word_forms(word)
+    tokens = re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))
+    return bool(tokens) and all(
+        token in allowed
+        or re.fullmatch(r"\d+(?:го|е|й|х|ое)?", token)
+        or token in WEEKDAYS
+        for token in tokens
+    )
+
+
+def is_complaint(text: str, slots: Slots) -> bool:
+    """Жалоба в ответ на вопрос о причине записи, а не упоминание процедуры."""
+    if slots.specialty_by_complaint is None:
+        return False
+    lowered = text.lower().replace("ё", "е").strip()
+    return bool(re.match(
+        r"^(?:у меня|меня|мне)\b|^(?:болит|болят|ноет|опух\w*|флюс)\b"
+        r"|^(?:зуб\w*|десн\w*|щека)\s+(?:болит|болят|ноет|опух\w*)\b"
+        r"|^(?:чистка зубов|удаление зуба|брекеты|кариес|пломба)[.! ]*$",
+        lowered,
+    ))
+
+
 def _find_doctor(tokens: list[str], doctors: list[dict]) -> str | None:
     # Сначала фамилии, потом специальности: «к хирургу Иванову» называет обоих.
     for doctor in doctors:
@@ -79,31 +133,40 @@ def _find_doctor(tokens: list[str], doctors: list[dict]) -> str | None:
     return None
 
 
-def _make_day(year: int, month: int, day_number: int, today: date,
-              explicit_year: bool = False) -> date | None:
+def _make_day(year: int, month: int, day_number: int, today: date) -> date | None:
     try:
         candidate = date(year, month, day_number)
     except ValueError:
         return None
-    if not explicit_year and candidate < today:
-        try:
-            candidate = candidate.replace(year=year + 1)
-        except ValueError:
-            return None
-    return candidate
+    # Без названного года не переносим дату молча на следующий год.
+    return candidate if candidate >= today else None
 
 
 def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
-    dot = re.search(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b", lowered)
+    dot = DOT_DATE_RE.search(lowered)
     if dot:
-        day_number, month = int(dot.group(1)), int(dot.group(2))
-        year = int(dot.group(3)) if dot.group(3) else today.year
-        return _make_day(year, month, day_number, today, explicit_year=bool(dot.group(3)))
+        day_number, month, year_text = dot.groups()
+        if len(day_number) > 2 or len(month) > 2:
+            return None
+        if year_text is None:
+            year = today.year
+        elif len(year_text) == 2:
+            year = 2000 + int(year_text)
+        elif len(year_text) == 4:
+            year = int(year_text)
+        else:
+            return None
+        return _make_day(year, int(month), int(day_number), today)
 
-    named = re.search(rf"\b(\d{{1,2}})(?:-е|е|й|х)?\s+({MONTHS_PATTERN})\b", lowered)
+    named = re.search(
+        rf"\b(\d{{1,2}}){ORDINAL_SUFFIX}\s+({MONTHS_PATTERN})\b"
+        r"(?:\s+(\d{4})(?:\s+года)?)?",
+        lowered,
+    )
     if named:
         return _make_day(
-            today.year, MONTHS[named.group(2).lower()], int(named.group(1)), today
+            int(named.group(3)) if named.group(3) else today.year,
+            MONTHS[named.group(2).lower()], int(named.group(1)), today,
         )
 
     # «Послезавтра» проверяем раньше «завтра» - оно содержится в длинном слове.
@@ -115,10 +178,9 @@ def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
         return today
 
     for token in tokens:
-        for weekday, stem in WEEKDAYS:
-            if token.startswith(stem):
-                delta = (weekday - today.weekday()) % 7
-                return today + timedelta(days=delta)
+        if token in WEEKDAYS:
+            delta = (WEEKDAYS[token] - today.weekday()) % 7
+            return today + timedelta(days=delta)
     return None
 
 
@@ -130,40 +192,49 @@ def _with_meridiem(hour: int, suffix: str | None) -> int:
     return hour
 
 
-def _find_time(lowered: str) -> time | None:
-    match = re.search(r"\b(\d{1,2}):(\d{2})\b", lowered)
+def _clinic_hour(hour: int) -> int:
+    # В разговорном «в четыре часа» единственный дневной вариант — 16:00.
+    return hour + 12 if 1 <= hour <= 7 else hour
+
+
+def _find_time(lowered: str) -> tuple[time | None, bool]:
+    """Отличаем отсутствующее время от явно названного, но неверного."""
+    match = re.search(r"\b(\d+):(\d+)(?:\s+(утра|дня|вечера|ночи))?\b", lowered)
     if match:
         try:
-            return time(int(match.group(1)), int(match.group(2)))
-        except ValueError:
-            return None
+            hour = _with_meridiem(int(match.group(1)), match.group(3))
+            return time(hour, int(match.group(2))), False
+        except (ValueError, OverflowError):
+            return None, True
 
     match = re.search(
-        r"\b(\d{1,2})(?:\s*(?:часа|часов))?\s+(утра|дня|вечера|ночи)\b", lowered
+        r"\b(\d+)(?:\s*(?:часа|часов|час))?\s+(утра|дня|вечера|ночи)\b", lowered
     )
     if match:
-        hour = _with_meridiem(int(match.group(1)), match.group(2))
         try:
-            return time(hour)
-        except ValueError:
-            return None
+            hour = _with_meridiem(int(match.group(1)), match.group(2))
+            return time(hour), False
+        except (ValueError, OverflowError):
+            return None, True
 
-    match = re.search(r"\b(\d{1,2})\s*(?:часа|часов)\b", lowered)
+    match = re.search(r"\b(\d+)\s*(?:часа|часов|час)\b", lowered)
     if match:
         try:
-            return time(int(match.group(1)))
-        except ValueError:
-            return None
+            return time(_clinic_hour(int(match.group(1)))), False
+        except (ValueError, OverflowError):
+            return None, True
 
-    for match in re.finditer(r"\bв\s+(\d{1,2})\b", lowered):
-        following = lowered[match.end():].strip().split()
-        if following and following[0].strip(".,") in MONTHS:
+    for match in re.finditer(r"\bв\s+(\d+)\b", lowered):
+        following = lowered[match.end():]
+        if re.match(rf"(?:-?(?:го|е|й|х|ое))?\s+(?:{MONTHS_PATTERN}|году|года)\b", following):
+            continue
+        if re.match(r"\.\d", following):
             continue
         try:
-            return time(int(match.group(1)))
-        except ValueError:
-            continue
-    return None
+            return time(_clinic_hour(int(match.group(1)))), False
+        except (ValueError, OverflowError):
+            return None, True
+    return None, False
 
 
 def _find_by_complaint(lowered: str, doctors: list[dict]) -> tuple[str | None, str | None]:
@@ -178,7 +249,7 @@ def _find_by_complaint(lowered: str, doctors: list[dict]) -> tuple[str | None, s
 def _has_date_attempt(lowered: str) -> bool:
     if re.search(rf"\b({MONTHS_PATTERN})\b", lowered):
         return True
-    if re.search(r"\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b", lowered):
+    if DOT_DATE_RE.search(lowered):
         return True
     return "числ" in lowered
 
@@ -196,11 +267,13 @@ def parse(
     # «С понедельника на среду»: нужна новая дата, старую убираем до разбора.
     target = MOVED_FROM_RE.sub("на ", lowered)
     day = _find_day(target, re.findall(r"[^\W_]+", target, flags=re.UNICODE), today)
+    at, bad_time = _find_time(target)
     return Slots(
         doctor_id=doctor_id,
         day=day,
-        at=_find_time(target),
+        at=at,
         specialty_by_complaint=specialty_by_complaint,
         pain=bool(PAIN_RE.search(lowered)),
-        bad_date=day is None and _has_date_attempt(lowered),
+        bad_date=day is None and _has_date_attempt(target),
+        bad_time=bad_time,
     )

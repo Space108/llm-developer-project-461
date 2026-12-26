@@ -14,7 +14,9 @@ INSTRUCT = "Instruct: Найди типовой вопрос пациента с
 
 @lru_cache(maxsize=1)
 def _client() -> OpenAI:
-    return OpenAI(base_url=config.EMBED_BASE_URL, api_key=config.LLM_API_KEY)
+    return OpenAI(
+        base_url=config.EMBED_BASE_URL, api_key=config.LLM_API_KEY, timeout=10.0, max_retries=0
+    )
 
 
 def embed(texts: list[str]) -> np.ndarray:

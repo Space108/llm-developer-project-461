@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ import yaml
 
 from voice import config
 from voice.embeddings import embed as default_embed
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,12 +51,19 @@ class Catalog:
             for example in item.examples:
                 self._example_items.append(item)
                 examples.append(example)
-        self._vectors = self._embed(examples)
+        self._examples = examples
+        try:
+            self._vectors = self._embed(examples)
+        except Exception:
+            logger.exception("Эмбеддинги недоступны при запуске")
+            self._vectors = None
 
     def scores(self, texts: list[str]) -> list[tuple[Item, float]]:
         """Для каждого текста возвращает ближайшую заготовку и её близость."""
         if not texts:
             return []
+        if self._vectors is None:
+            self._vectors = self._embed(self._examples)
         query_vectors = self._embed(texts)
         similarities = query_vectors @ self._vectors.T
         result: list[tuple[Item, float]] = []

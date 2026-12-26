@@ -68,9 +68,12 @@ def test_parse_time_of_day_words():
     assert parse("На 7 декабря в 14:30.", DOCTORS, TODAY).at == time(14, 30)
 
 
-def test_parse_past_date_means_next_year():
-    slots = parse("Запишите меня на 15 ноября.", DOCTORS, TODAY)
-    assert slots.day == date(2027, 11, 15)
+def test_parse_past_date_does_not_guess_next_year():
+    slots = parse("Запишите меня на 30 ноября.", DOCTORS, TODAY)
+    assert slots.day is None
+    assert slots.bad_date
+    assert parse("На 30 ноября 2027 года.", DOCTORS, TODAY).day == date(2027, 11, 30)
+    assert parse("На 30.11.2026.", DOCTORS, TODAY).bad_date
 
 
 def test_parse_future_date_this_year():
@@ -116,3 +119,58 @@ def test_parse_complaints_and_pain():
     slots = parse("На 32 декабря.", DOCTORS, TODAY, use_complaints=True)
     assert slots.day is None
     assert slots.bad_date is True
+
+
+def test_parse_ordinal_and_colloquial_time():
+    assert parse("7-го декабря в 4 часа", DOCTORS, TODAY).day == date(2026, 12, 7)
+    assert parse("7-го декабря в 4 часа", DOCTORS, TODAY).at == time(16, 0)
+    assert parse("в 4 утра", DOCTORS, TODAY).at == time(4, 0)
+    assert parse("в 04:00", DOCTORS, TODAY).at == time(4, 0)
+
+
+def test_invalid_calendar_date_is_not_rolled_over():
+    assert parse("На 30 февраля.", DOCTORS, TODAY).bad_date
+    assert parse("На 30 февраля.", DOCTORS, TODAY).day is None
+    assert parse("На 7 декабря в 25:61.", DOCTORS, TODAY).bad_time
+
+
+def test_invalid_spoken_hour_is_not_treated_as_missing():
+    for utterance in (
+        "На 7 декабря в 25 часов", "На 7 декабря в 24",
+        "На 7 декабря в 99 утра", "На 7 декабря в 4:99",
+    ):
+        slots = parse(utterance, DOCTORS, TODAY)
+        assert slots.at is None
+        assert slots.bad_time
+    assert not parse("На 7 декабря", DOCTORS, TODAY).bad_time
+    assert parse("На 7 декабря в 4 часа", DOCTORS, TODAY).at == time(16, 0)
+
+
+def test_reschedule_ordinal_and_numeric_dates_take_destination():
+    for text in (
+        "Перенесите с 7-го декабря на 10-е декабря",
+        "Перенесите с 07.12.2026 на 10.12.2026",
+        "Перенесите с 7-го декабря в 11:00 на 10-е декабря в 12:30",
+    ):
+        result = parse(text, DOCTORS, TODAY)
+        assert result.day == date(2026, 12, 10)
+    assert result.at == time(12, 30)
+    assert parse("Перенесите с 7 декабря на 30 февраля", DOCTORS, TODAY).bad_date
+
+
+def test_weekday_is_not_a_prefix_of_unrelated_words():
+    assert parse("Средства оплаты", DOCTORS, TODAY).day is None
+
+
+def test_short_numeric_year_is_explicit_and_never_ignored():
+    assert parse("На 7.12.27", DOCTORS, TODAY).day == date(2027, 12, 7)
+    assert parse("На 30.11.26", DOCTORS, TODAY).bad_date
+    assert parse("На 7.12.2", DOCTORS, TODAY).bad_date
+    assert parse("Перенесите с 7.12.26 на 10.12.27", DOCTORS, TODAY).day == date(2027, 12, 10)
+
+
+def test_colon_time_with_meridiem():
+    assert parse("В 4:30 дня", DOCTORS, TODAY).at == time(16, 30)
+    assert parse("В 5:15 вечера", DOCTORS, TODAY).at == time(17, 15)
+    assert parse("В 4:30 утра", DOCTORS, TODAY).at == time(4, 30)
+    assert parse("В 25:30 дня", DOCTORS, TODAY).bad_time

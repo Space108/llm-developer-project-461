@@ -84,7 +84,8 @@ def _replace_time_genitive(match: re.Match[str]) -> str:
 
 def _replace_range(match: re.Match[str]) -> str:
     start, end = (num2words(int(part), lang="ru", case="genitive") for part in match.groups())
-    return f"с {start} до {end}"
+    prefix = "С" if match.group(0)[0].isupper() else "с"
+    return f"{prefix} {start} до {end}"
 
 
 def _replace_rubles(match: re.Match[str]) -> str:
@@ -146,7 +147,12 @@ def normalize(text: str) -> str:
         result,
         flags=re.IGNORECASE,
     )
-    result = re.sub(r"\bс\s+(\d{1,2})\s+до\s+(\d{1,2})\b(?![:.,]\d)", _replace_range, result)
+    result = re.sub(
+        r"\bс\s+(\d{1,2})\s+до\s+(\d{1,2})\b(?![:.,]\d)",
+        _replace_range,
+        result,
+        flags=re.IGNORECASE,
+    )
     result = re.sub(r"\b(\d{1,2}):(\d{2})\b", _replace_time, result)
 
     # 6. Суммы в рублях: «3 500 ₽», «21 руб.», «1 200 рублей»
