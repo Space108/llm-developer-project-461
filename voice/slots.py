@@ -36,6 +36,7 @@ class Slots:
     specialty_by_complaint: str | None = None
     pain: bool = False
     bad_date: bool = False
+    bad_time: bool = False
 
 
 # Узкие специальности проверяем раньше терапевта, иначе «болит зуб мудрости»
@@ -79,18 +80,13 @@ def _find_doctor(tokens: list[str], doctors: list[dict]) -> str | None:
     return None
 
 
-def _make_day(year: int, month: int, day_number: int, today: date,
-              explicit_year: bool = False) -> date | None:
+def _make_day(year: int, month: int, day_number: int, today: date) -> date | None:
     try:
         candidate = date(year, month, day_number)
     except ValueError:
         return None
-    if not explicit_year and candidate < today:
-        try:
-            candidate = candidate.replace(year=year + 1)
-        except ValueError:
-            return None
-    return candidate
+    # Без названного года не переносим дату молча на следующий год.
+    return candidate if candidate >= today else None
 
 
 def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
@@ -98,12 +94,17 @@ def _find_day(lowered: str, tokens: list[str], today: date) -> date | None:
     if dot:
         day_number, month = int(dot.group(1)), int(dot.group(2))
         year = int(dot.group(3)) if dot.group(3) else today.year
-        return _make_day(year, month, day_number, today, explicit_year=bool(dot.group(3)))
+        return _make_day(year, month, day_number, today)
 
-    named = re.search(rf"\b(\d{{1,2}})(?:-е|е|й|х)?\s+({MONTHS_PATTERN})\b", lowered)
+    named = re.search(
+        rf"\b(\d{{1,2}})(?:-?(?:го|е|й|х|ое))?\s+({MONTHS_PATTERN})\b"
+        r"(?:\s+(\d{4})(?:\s+года)?)?",
+        lowered,
+    )
     if named:
         return _make_day(
-            today.year, MONTHS[named.group(2).lower()], int(named.group(1)), today
+            int(named.group(3)) if named.group(3) else today.year,
+            MONTHS[named.group(2).lower()], int(named.group(1)), today,
         )
 
     # «Послезавтра» проверяем раньше «завтра» - оно содержится в длинном слове.
@@ -130,6 +131,11 @@ def _with_meridiem(hour: int, suffix: str | None) -> int:
     return hour
 
 
+def _clinic_hour(hour: int) -> int:
+    # В разговорном «в четыре часа» единственный дневной вариант — 16:00.
+    return hour + 12 if 1 <= hour <= 7 else hour
+
+
 def _find_time(lowered: str) -> time | None:
     match = re.search(r"\b(\d{1,2}):(\d{2})\b", lowered)
     if match:
@@ -151,16 +157,18 @@ def _find_time(lowered: str) -> time | None:
     match = re.search(r"\b(\d{1,2})\s*(?:часа|часов)\b", lowered)
     if match:
         try:
-            return time(int(match.group(1)))
+            return time(_clinic_hour(int(match.group(1))))
         except ValueError:
             return None
 
     for match in re.finditer(r"\bв\s+(\d{1,2})\b", lowered):
-        following = lowered[match.end():].strip().split()
-        if following and following[0].strip(".,") in MONTHS:
+        following = lowered[match.end():]
+        if re.match(rf"(?:-?(?:го|е|й|х|ое))?\s+(?:{MONTHS_PATTERN})\b", following):
+            continue
+        if re.match(r"\.\d", following):
             continue
         try:
-            return time(int(match.group(1)))
+            return time(_clinic_hour(int(match.group(1))))
         except ValueError:
             continue
     return None
@@ -196,11 +204,13 @@ def parse(
     # «С понедельника на среду»: нужна новая дата, старую убираем до разбора.
     target = MOVED_FROM_RE.sub("на ", lowered)
     day = _find_day(target, re.findall(r"[^\W_]+", target, flags=re.UNICODE), today)
+    at = _find_time(target)
     return Slots(
         doctor_id=doctor_id,
         day=day,
-        at=_find_time(target),
+        at=at,
         specialty_by_complaint=specialty_by_complaint,
         pain=bool(PAIN_RE.search(lowered)),
-        bad_date=day is None and _has_date_attempt(lowered),
+        bad_date=day is None and _has_date_attempt(target),
+        bad_time=at is None and bool(re.search(r"\b\d{1,2}:\d{2}\b", target)),
     )

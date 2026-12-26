@@ -61,3 +61,7 @@ def test_normalize_time_after_prepositions():
 def test_normalize_stress_on_stoit():
     out = normalize("Сколько стоит чистка зубов?")
     assert "сто́ит" in out
+
+
+def test_normalize_range_at_start():
+    assert normalize("С 9 до 20.") == "С девяти до двадцати."

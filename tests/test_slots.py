@@ -68,9 +68,12 @@ def test_parse_time_of_day_words():
     assert parse("На 7 декабря в 14:30.", DOCTORS, TODAY).at == time(14, 30)
 
 
-def test_parse_past_date_means_next_year():
-    slots = parse("Запишите меня на 15 ноября.", DOCTORS, TODAY)
-    assert slots.day == date(2027, 11, 15)
+def test_parse_past_date_does_not_guess_next_year():
+    slots = parse("Запишите меня на 30 ноября.", DOCTORS, TODAY)
+    assert slots.day is None
+    assert slots.bad_date
+    assert parse("На 30 ноября 2027 года.", DOCTORS, TODAY).day == date(2027, 11, 30)
+    assert parse("На 30.11.2026.", DOCTORS, TODAY).bad_date
 
 
 def test_parse_future_date_this_year():
@@ -116,3 +119,16 @@ def test_parse_complaints_and_pain():
     slots = parse("На 32 декабря.", DOCTORS, TODAY, use_complaints=True)
     assert slots.day is None
     assert slots.bad_date is True
+
+
+def test_parse_ordinal_and_colloquial_time():
+    assert parse("7-го декабря в 4 часа", DOCTORS, TODAY).day == date(2026, 12, 7)
+    assert parse("7-го декабря в 4 часа", DOCTORS, TODAY).at == time(16, 0)
+    assert parse("в 4 утра", DOCTORS, TODAY).at == time(4, 0)
+    assert parse("в 04:00", DOCTORS, TODAY).at == time(4, 0)
+
+
+def test_invalid_calendar_date_is_not_rolled_over():
+    assert parse("На 30 февраля.", DOCTORS, TODAY).bad_date
+    assert parse("На 30 февраля.", DOCTORS, TODAY).day is None
+    assert parse("На 7 декабря в 25:61.", DOCTORS, TODAY).bad_time
