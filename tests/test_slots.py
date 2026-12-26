@@ -132,3 +132,15 @@ def test_invalid_calendar_date_is_not_rolled_over():
     assert parse("На 30 февраля.", DOCTORS, TODAY).bad_date
     assert parse("На 30 февраля.", DOCTORS, TODAY).day is None
     assert parse("На 7 декабря в 25:61.", DOCTORS, TODAY).bad_time
+
+
+def test_invalid_spoken_hour_is_not_treated_as_missing():
+    for utterance in (
+        "На 7 декабря в 25 часов", "На 7 декабря в 24",
+        "На 7 декабря в 99 утра", "На 7 декабря в 4:99",
+    ):
+        slots = parse(utterance, DOCTORS, TODAY)
+        assert slots.at is None
+        assert slots.bad_time
+    assert not parse("На 7 декабря", DOCTORS, TODAY).bad_time
+    assert parse("На 7 декабря в 4 часа", DOCTORS, TODAY).at == time(16, 0)

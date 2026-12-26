@@ -71,3 +71,31 @@ def test_confirmation():
     assert confirmation("Не надо.") == "no"
     assert confirmation("The.") is None
     assert confirmation("Какой у клиники режим работы?") is None
+
+
+@pytest.mark.parametrize("text", [
+    "Расскажите про оплату",
+    "Цена консультации",
+    "А лечить зубы больно",
+    "Больно ли лечить зубы",
+    "Сколько стоит записаться к ортодонту?",
+    "Как отменить запись?",
+])
+def test_information_requests_are_questions_without_punctuation(text):
+    from voice.actions import is_question
+
+    assert is_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Можно ли записаться к Кузнецову?",
+    "Можно записаться на приём",
+    "Подскажите, можно ли перенести запись?",
+    "Могу ли отменить запись?",
+    "У меня болит зуб",
+    "Хочу записаться на удаление зуба",
+])
+def test_appointment_requests_are_not_information_questions(text):
+    from voice.actions import is_question
+
+    assert not is_question(text)

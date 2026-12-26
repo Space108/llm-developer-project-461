@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
 
@@ -32,6 +32,7 @@ PHRASES = {
     ),
     "confirm_nothing": "Сейчас нет действия, которое нужно подтвердить.",
     "confirm_clarify": "Не понял вас. Скажите, пожалуйста, «да» или «нет».",
+    "offer_interrupted": "Не понял вас. Если хотите продолжить, уточните просьбу.",
     "no_book": "Хорошо, не записываю.",
     "no_cancel": "Хорошо, запись остаётся.",
     "no_reschedule": "Хорошо, не переношу.",
@@ -108,6 +109,8 @@ class BookingDraft:
     at: clock_time | None = None
     pain: bool = False
     doctor_asks: int = 0
+    needs_date_correction: bool = False
+    needs_time_correction: bool = False
 
     def merge(self, slots: Slots) -> None:
         """Новое значение заменяет старое, пустое не стирает известное."""
@@ -115,6 +118,14 @@ class BookingDraft:
         self.day = None if slots.bad_date else slots.day or self.day
         self.at = None if slots.bad_time else slots.at or self.at
         self.pain = slots.pain or self.pain
+        if slots.bad_date:
+            self.needs_date_correction = True
+        elif slots.day is not None:
+            self.needs_date_correction = False
+        if slots.bad_time:
+            self.needs_time_correction = True
+        elif slots.at is not None:
+            self.needs_time_correction = False
 
 
 @dataclass
@@ -269,26 +280,28 @@ class Assistant:
         self, session_id: str, transcript: str, offered: PendingAction | None
     ) -> Reply:
         """Цепочка проверок: каждая либо отвечает, либо пропускает реплику дальше."""
-        session = self._session(session_id)
         if actions.is_question(transcript):
-            # Вопрос прерывает ожидание согласия, но не стирает собранные поля.
-            # Уже подтверждённое действие выполняется независимо от вопроса.
-            if session.pending is None or not session.pending.confirmed:
-                pending = session.pending
-                if pending is not None and pending.kind != "cancel":
-                    session.draft = BookingDraft(
-                        action=pending.kind,
-                        doctor_id=pending.doctor_id,
-                        day=pending.start.date(),
-                        at=pending.start.time(),
-                    )
-                session.new_request()
-            return await self._question(transcript)
+            return await self._question(session_id, transcript)
         return (
             await self._confirmation(session_id, transcript, offered)
             or await self._action(session_id, transcript)
-            or await self._question(transcript)
+            or await self._question(session_id, transcript)
         )
+
+    def _interrupt_offer(self, session_id: str) -> None:
+        """Смена темы снимает любое неподтверждённое предложение и поиск."""
+        session = self._session(session_id)
+        pending = session.pending
+        if pending is not None and pending.confirmed:
+            return
+        if pending is not None and pending.kind != "cancel":
+            session.draft = BookingDraft(
+                action=pending.kind,
+                doctor_id=pending.doctor_id,
+                day=pending.start.date(),
+                at=pending.start.time(),
+            )
+        session.new_request()
 
     async def _confirmation(
         self, session_id: str, transcript: str, offered: PendingAction | None
@@ -322,18 +335,32 @@ class Assistant:
             if words[0] in DIRECT_ANSWERS:
                 return self._say("clarify", "confirm_nothing")
             return None
+        if pending is not None and not pending.confirmed and action is None:
+            slots = parse_slots(transcript, self.doctors, self.today)
+            if slots.day or slots.at or slots.bad_date or slots.bad_time:
+                return await self._change_offer(session_id, pending, transcript)
         if pending is not None and action is None and len(words) <= 2:
-            return self._say("clarify", "confirm_clarify")
+            # «Цена консультации» может прийти без знака вопроса. Сначала
+            # проверяем заготовки, а непонятную реплику связывать со старым «да» нельзя.
+            self._interrupt_offer(session_id)
+            match = await self._match(transcript)
+            if match.item is not None:
+                return self._template(match)
+            return self._say("clarify", "offer_interrupted")
         return None
 
     async def _consent(
         self, session_id: str, pending: PendingAction, transcript: str, answer: str
     ) -> Reply | None:
         """Согласие: чистое выполняем, с добавкой - меняем предложение или переспрашиваем."""
+        words = actions.words(transcript)
+        if actions.conflicting_commands(words) or (
+            pending.kind == "cancel" and actions.BOOK_COMMANDS.intersection(words)
+        ):
+            self._interrupt_offer(session_id)
+            return self._say("clarify", "offer_interrupted")
         if actions.detect(transcript) not in SAME_REQUEST[pending.kind]:
             return None
-        if pending.kind == "cancel" and "записывайте" in actions.words(transcript):
-            return self._say("clarify", "confirm_clarify")
         if answer == "yes":
             if not pending.confirmed:
                 pending.confirmed = True
@@ -362,10 +389,15 @@ class Assistant:
                 action=pending.kind, doctor_id=pending.doctor_id,
                 day=None if slots.bad_date else pending.start.date(),
                 at=None if slots.bad_time else pending.start.time(),
+                needs_date_correction=slots.bad_date,
+                needs_time_correction=slots.bad_time,
             )
             session.new_request()
             return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
         if pending.kind == "cancel" or negated or not (named or other_day or other_time):
+            if not (actions.AGREE | actions.FILLER).issuperset(actions.words(transcript)):
+                self._interrupt_offer(session_id)
+                return self._say("clarify", "offer_interrupted")
             return self._say("clarify", "confirm_clarify")
 
         draft = BookingDraft(
@@ -398,17 +430,21 @@ class Assistant:
         if kind is None or self.today is None:
             return None
 
-        slots = parse_slots(transcript, self.doctors, self.today, use_complaints=kind == "book")
+        slots = parse_slots(
+            transcript, self.doctors, self.today,
+            use_complaints=kind == "book" and (
+                action is not None or draft is None or draft.doctor_id is None
+            ),
+        )
         if action is None and slots == Slots():
-            # Вежливое завершение разговора не начинает новый поиск.
-            if actions.confirmation(transcript) == "partial" or "спасибо" in actions.words(
-                transcript
+            # Черновик после смены темы не может сам начать новый поиск.
+            # На «не знаю», когда выбираем врача, повторяем вопрос со списком.
+            if not (
+                draft is not None
+                and draft.doctor_id is None
+                and re.search(r"\bне знаю\b", transcript.lower())
             ):
-                return await self._question(transcript)
-            # Реплика ничего не добавила к черновику: возможно, это типовой вопрос.
-            match = await self._match(transcript)
-            if match.item is not None:
-                return self._template(match)
+                return await self._question(session_id, transcript)
 
         if draft is None or draft.action != kind:
             draft = BookingDraft(action=kind)
@@ -424,8 +460,10 @@ class Assistant:
     ) -> Reply:
         """Спросить недостающее или запустить поиск времени."""
         specialty = slots.specialty_by_complaint
-        if slots.bad_date or slots.bad_time:
-            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
+        if draft.needs_date_correction or draft.needs_time_correction:
+            return self._say(
+                "clarify", "ask_bad_date" if draft.needs_date_correction else "ask_bad_time"
+            )
         if draft.doctor_id is None:
             draft.doctor_asks += 1
             if draft.doctor_asks == 1:
@@ -438,25 +476,25 @@ class Assistant:
                 )
             return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_date")
 
-        self._session(session_id).draft = None
         if specialty:
             reply = await self._say_live(
                 "action", f"С этим поможет {specialty}. {PHRASES['checking']}"
             )
         else:
             reply = self._say("action", "checking")
-        self._spawn(self._offer_slot(session_id, draft, request))
+        self._spawn(self._offer_slot(session_id, replace(draft), request))
         return reply
 
     def _reschedule(
         self, session_id: str, draft: BookingDraft, slots: Slots, request: int
     ) -> Reply:
         """Спросить новый день или запустить поиск записи и времени."""
-        if slots.bad_date or slots.bad_time:
-            return self._say("clarify", "ask_bad_date" if slots.bad_date else "ask_bad_time")
+        if draft.needs_date_correction or draft.needs_time_correction:
+            return self._say(
+                "clarify", "ask_bad_date" if draft.needs_date_correction else "ask_bad_time"
+            )
         if draft.day is None:
             return self._say("clarify", "ask_new_date")
-        self._session(session_id).draft = None
         self._spawn(self._prepare_reschedule(session_id, draft.day, draft.at, request))
         return self._say("action", "checking")
 
@@ -467,15 +505,19 @@ class Assistant:
             logger.exception("Не удалось подобрать заготовку")
             return Match(None, 0.0)
 
-    async def _question(self, transcript: str) -> Reply:
+    async def _question(self, session_id: str, transcript: str) -> Reply:
         """Типовой вопрос отвечает заготовка, остальные - LLM."""
+        self._interrupt_offer(session_id)
         # В каталоге и моке нет способов оплаты. Это не вопрос ни о цене,
         # ни о режиме работы: не доверяем догадке модели или близкому совпадению.
         lowered = transcript.lower()
-        if re.search(r"\b(?:оплат\w*|картой|картою|наличными|безнал\w*)\b", lowered):
+        if actions.PAYMENT_RE.search(lowered):
             return self._say("clarify", "unknown")
-        if re.search(r"\bрежим работы\b", lowered) and "hours" in self._templates:
+        if re.search(r"\b(?:режим|часы) работы\b", lowered) and "hours" in self._templates:
             return Reply("template", self._templates["hours"], score=1.0)
+        if re.fullmatch(r"(?:цена|стоимость) консультации[?.! ]*", lowered):
+            if "price_consultation" in self._templates:
+                return Reply("template", self._templates["price_consultation"], score=1.0)
         match = await self._match(transcript)
         if match.item is not None:
             return self._template(match)

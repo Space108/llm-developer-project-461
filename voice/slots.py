@@ -136,42 +136,43 @@ def _clinic_hour(hour: int) -> int:
     return hour + 12 if 1 <= hour <= 7 else hour
 
 
-def _find_time(lowered: str) -> time | None:
-    match = re.search(r"\b(\d{1,2}):(\d{2})\b", lowered)
+def _find_time(lowered: str) -> tuple[time | None, bool]:
+    """Отличаем отсутствующее время от явно названного, но неверного."""
+    match = re.search(r"\b(\d+):(\d+)\b", lowered)
     if match:
         try:
-            return time(int(match.group(1)), int(match.group(2)))
-        except ValueError:
-            return None
+            return time(int(match.group(1)), int(match.group(2))), False
+        except (ValueError, OverflowError):
+            return None, True
 
     match = re.search(
-        r"\b(\d{1,2})(?:\s*(?:часа|часов))?\s+(утра|дня|вечера|ночи)\b", lowered
+        r"\b(\d+)(?:\s*(?:часа|часов|час))?\s+(утра|дня|вечера|ночи)\b", lowered
     )
     if match:
-        hour = _with_meridiem(int(match.group(1)), match.group(2))
         try:
-            return time(hour)
-        except ValueError:
-            return None
+            hour = _with_meridiem(int(match.group(1)), match.group(2))
+            return time(hour), False
+        except (ValueError, OverflowError):
+            return None, True
 
-    match = re.search(r"\b(\d{1,2})\s*(?:часа|часов)\b", lowered)
+    match = re.search(r"\b(\d+)\s*(?:часа|часов|час)\b", lowered)
     if match:
         try:
-            return time(_clinic_hour(int(match.group(1))))
-        except ValueError:
-            return None
+            return time(_clinic_hour(int(match.group(1)))), False
+        except (ValueError, OverflowError):
+            return None, True
 
-    for match in re.finditer(r"\bв\s+(\d{1,2})\b", lowered):
+    for match in re.finditer(r"\bв\s+(\d+)\b", lowered):
         following = lowered[match.end():]
-        if re.match(rf"(?:-?(?:го|е|й|х|ое))?\s+(?:{MONTHS_PATTERN})\b", following):
+        if re.match(rf"(?:-?(?:го|е|й|х|ое))?\s+(?:{MONTHS_PATTERN}|году|года)\b", following):
             continue
         if re.match(r"\.\d", following):
             continue
         try:
-            return time(_clinic_hour(int(match.group(1))))
-        except ValueError:
-            continue
-    return None
+            return time(_clinic_hour(int(match.group(1)))), False
+        except (ValueError, OverflowError):
+            return None, True
+    return None, False
 
 
 def _find_by_complaint(lowered: str, doctors: list[dict]) -> tuple[str | None, str | None]:
@@ -204,7 +205,7 @@ def parse(
     # «С понедельника на среду»: нужна новая дата, старую убираем до разбора.
     target = MOVED_FROM_RE.sub("на ", lowered)
     day = _find_day(target, re.findall(r"[^\W_]+", target, flags=re.UNICODE), today)
-    at = _find_time(target)
+    at, bad_time = _find_time(target)
     return Slots(
         doctor_id=doctor_id,
         day=day,
@@ -212,5 +213,5 @@ def parse(
         specialty_by_complaint=specialty_by_complaint,
         pain=bool(PAIN_RE.search(lowered)),
         bad_date=day is None and _has_date_attempt(target),
-        bad_time=at is None and bool(re.search(r"\b\d{1,2}:\d{2}\b", target)),
+        bad_time=bad_time,
     )

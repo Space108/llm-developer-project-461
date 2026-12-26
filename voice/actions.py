@@ -33,18 +33,39 @@ EXPLICIT_AGREE = frozenset(
 
 # Вопросы о клинике и лечении не должны превращаться в просьбу о записи,
 # даже если в них есть название врача, дата или слово «больно».
+PAYMENT_RE = re.compile(
+    r"\b(?:оплат\w*|картой|картою|наличными|безнал\w*|принимаете\s+карт\w*)\b"
+)
+INFO_RE = re.compile(
+    r"\b(?:цен[аыуе]|стоимост\w*|адрес|"
+    r"режим работы|часы работы|не больно|больно ли|сколько|поч[её]м|почему|зачем)\b"
+    r"|\b(?:лечить|сверлить|удалять|ставить|лечени\w*|удалени\w*|укол\w*)\b"
+    r"[^.!?]*\bбольно\b"
+    r"|\bбольно\b[^.!?]*"
+    r"\b(?:лечить|сверлить|удалять|ставить|лечени\w*|удалени\w*|укол\w*)\b"
+)
 QUESTION_RE = re.compile(
-    r"\b(?:как(?:ой|ая|ое|ие|ова)?|где|когда|сколько|поч[её]м|почему|зачем|"
-    r"можно ли|можно оплатить|ли|режим работы|адрес|не больно|больно ли)\b"
+    r"\b(?:как(?:ой|ая|ое|ие|ова)?|где|когда|можно ли|ли|"
+    r"расскажите|объясните|подскажите)\b"
 )
 LEADING_REQUEST_RE = re.compile(
     r"^(?:пожалуйста[, ]+)?(?:хочу\b|нужно\b|надо\b|запишите\b|"
     r"перенесите\b|отмените\b|записаться\b|отменить\b|перенести\b)"
 )
+POLITE_REQUEST_RE = re.compile(
+    r"^(?:(?:подскажите|скажите|пожалуйста)[, ]+)?"
+    r"(?:можно|могу|можете)(?:\s+ли)?(?:\s+(?:мне|меня|я|вы|мою запись))?"
+    r"\s+(?:записаться|записать|перенести|отменить)\b"
+)
 
 
 def is_question(text: str) -> bool:
     lowered = text.lower().replace("ё", "е").strip()
+    if PAYMENT_RE.search(lowered) or INFO_RE.search(lowered):
+        return True
+    # «Можно ли записаться?» — вежливая просьба, а не вопрос о клинике.
+    if POLITE_REQUEST_RE.search(lowered):
+        return False
     if QUESTION_RE.search(lowered):
         return True
     # В форме «Отменить запись?» пациент всё же просит предложить действие.
@@ -72,6 +93,18 @@ def words(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))
 
 
+BOOK_COMMANDS = frozenset(("запишите", "записывайте", "оформляйте"))
+COMMANDS = (
+    BOOK_COMMANDS,
+    frozenset(("перенесите", "переносите")),
+    frozenset(("отмените", "отменяйте")),
+)
+
+
+def conflicting_commands(tokens: list[str]) -> bool:
+    return sum(bool(group.intersection(tokens)) for group in COMMANDS) > 1
+
+
 def confirmation(text: str) -> str | None:
     """Распознаёт ответ на предложение: yes, no, partial или None.
 
@@ -85,6 +118,8 @@ def confirmation(text: str) -> str | None:
     if not meaning or meaning[0] not in AGREE:
         return None
     if not AGREE.issuperset(meaning):
+        return "partial"
+    if conflicting_commands(tokens):
         return "partial"
     if EXPLICIT_AGREE.intersection(tokens):
         return "yes"
